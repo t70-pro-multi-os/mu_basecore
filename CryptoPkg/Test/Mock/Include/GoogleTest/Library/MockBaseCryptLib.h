@@ -19,6 +19,91 @@ struct MockBaseCryptLib {
   MOCK_INTERFACE_DECLARATION (MockBaseCryptLib);
 
   MOCK_FUNCTION_DECLARATION (
+    BOOLEAN,
+    CmsVerify,
+    (
+     IN CONST UINT8  *P7Data,
+     IN UINTN        P7Length,
+     IN CONST UINT8  *TrustedCert,
+     IN UINTN        CertLength,
+     IN CONST UINT8  *InData,
+     IN UINTN        DataLength,
+     OUT UINT8       **SignerChain OPTIONAL,
+     OUT UINTN       *SignerChainSize OPTIONAL
+    )
+    );
+
+  MOCK_FUNCTION_DECLARATION (
+    EFI_STATUS,
+    GetTrustAnchorX509FromAuthData,
+    (
+     IN OUT VOID      **CacheHandle OPTIONAL,
+     IN CONST EFI_GUID  *TbsHashAlgorithm,
+     IN CONST UINT8   *TbsCertHash,
+     IN UINTN         TbsCertHashSize,
+     IN CONST UINT8   *AuthData,
+     IN UINTN         AuthDataSize,
+     OUT UINT8        **TrustAnchorX509,
+     OUT UINTN        *TrustAnchorX509Size
+    )
+    );
+
+  MOCK_FUNCTION_DECLARATION (
+    VOID,
+    FreeTrustAnchorX509Cache,
+    (
+     IN VOID  *CacheHandle OPTIONAL
+    )
+    );
+
+  MOCK_FUNCTION_DECLARATION (
+    EFI_STATUS,
+    AuthenticodeVerifyEx,
+    (
+     IN CONST UINT8  *AuthData,
+     IN UINTN        AuthDataSize,
+     IN CONST UINT8  *TrustedCert,
+     IN UINTN        CertSize,
+     IN CONST UINT8  *ImageHash,
+     IN UINTN        HashSize,
+     OUT UINT8       **CertChain OPTIONAL,
+     OUT UINTN       *CertChainSize OPTIONAL
+    )
+    );
+
+  MOCK_FUNCTION_DECLARATION (
+    EFI_STATUS,
+    GetAuthenticodeHashAlgorithm,
+    (
+     IN CONST UINT8  *AuthData,
+     IN UINTN        AuthDataSize,
+     OUT EFI_GUID    *HashType
+    )
+    );
+
+  MOCK_FUNCTION_DECLARATION (
+    EFI_STATUS,
+    HashAllByGuid,
+    (
+     IN CONST EFI_GUID  *HashType,
+     IN CONST VOID      *Buffer,
+     IN UINTN           BufferSize,
+     OUT UINT8          *Digest,
+     OUT UINTN          *DigestSize
+    )
+    );
+
+  MOCK_FUNCTION_DECLARATION (
+    EFI_STATUS,
+    GetCryptoOpCapability,
+    (
+     IN  CONST EFI_GUID            *OpIdGuid,
+     OUT BASE_CRYPT_OP_CAPABILITY  **Capabilities,
+     OUT UINTN                     *CapabilityCount
+    )
+    );
+
+  MOCK_FUNCTION_DECLARATION (
     UINTN,
     Md5GetContextSize,
     (
@@ -893,6 +978,15 @@ struct MockBaseCryptLib {
     );
 
   MOCK_FUNCTION_DECLARATION (
+    UINTN,
+    CmsGetSignerInfoNum,
+    (
+     IN  CONST UINT8  *P7Data,
+     IN  UINTN        P7Length
+    )
+    );
+
+  MOCK_FUNCTION_DECLARATION (
     BOOLEAN,
     Pkcs7Encrypt,
     (
@@ -1112,6 +1206,14 @@ struct MockBaseCryptLib {
     VOID *,
     DhNew,
     (
+    )
+    );
+  MOCK_FUNCTION_DECLARATION (
+    BOOLEAN,
+    X509IsPublicKeySupported,
+    (
+     IN CONST UINT8  *Cert,
+     IN UINTN        CertSize
     )
     );
 

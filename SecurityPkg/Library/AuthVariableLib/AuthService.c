@@ -133,6 +133,7 @@ typedef struct {
   VOID                         **HashShaCtx;
   UINT8                        *OidValue;
   UINTN                        OidLength;
+  CONST CHAR8                  *OidString; // MU_CHANGE
 } EFI_HASH_INFO;
 
 //
@@ -144,30 +145,59 @@ UINT8  mSha256OidValue[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0
 UINT8  mSha384OidValue[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02 };
 UINT8  mSha512OidValue[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03 };
 
+// MU_CHANGE [BEGIN] - Share verifier digest support with ECIT reporting.
 EFI_HASH_INFO  mHashInfo[] = {
-  { SHA256_DIGEST_SIZE, Sha256GetContextSize, Sha256Init, Sha256Update, Sha256Final, &mHashSha256Ctx, mSha256OidValue, 9 },
-  { SHA384_DIGEST_SIZE, Sha384GetContextSize, Sha384Init, Sha384Update, Sha384Final, &mHashSha384Ctx, mSha384OidValue, 9 },
-  { SHA512_DIGEST_SIZE, Sha512GetContextSize, Sha512Init, Sha512Update, Sha512Final, &mHashSha512Ctx, mSha512OidValue, 9 },
+  { SHA256_DIGEST_SIZE, Sha256GetContextSize, Sha256Init, Sha256Update, Sha256Final, &mHashSha256Ctx, mSha256OidValue, 9, "2.16.840.1.101.3.4.2.1" },
+  { SHA384_DIGEST_SIZE, Sha384GetContextSize, Sha384Init, Sha384Update, Sha384Final, &mHashSha384Ctx, mSha384OidValue, 9, "2.16.840.1.101.3.4.2.2" },
+  { SHA512_DIGEST_SIZE, Sha512GetContextSize, Sha512Init, Sha512Update, Sha512Final, &mHashSha512Ctx, mSha512OidValue, 9, "2.16.840.1.101.3.4.2.3" },
 };
+
+BOOLEAN
+AuthServiceIsSupportedDigest (
+  IN CONST BASE_CRYPT_OP_CAPABILITY  *Capability
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < ARRAY_SIZE (mHashInfo); Index++) {
+    if ((Capability->AlgorithmOid != NULL) &&
+        (Capability->AlgorithmOidSize == AsciiStrSize (mHashInfo[Index].OidString)) &&
+        (CompareMem (Capability->AlgorithmOid, mHashInfo[Index].OidString, Capability->AlgorithmOidSize) == 0))
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+// MU_CHANGE [END]
 
 //
 // Requirement for different signature type which have been defined in UEFI spec.
 // These data are used to perform SignatureList format check while setting PK/KEK variable.
 //
 EFI_SIGNATURE_ITEM  mSupportSigItem[] = {
-  // {SigType,                       SigHeaderSize,   SigDataSize  }
-  { EFI_CERT_SHA256_GUID,         0, 32            },
-  { EFI_CERT_RSA2048_GUID,        0, 256           },
-  { EFI_CERT_RSA2048_SHA256_GUID, 0, 256           },
-  { EFI_CERT_SHA1_GUID,           0, 20            },
-  { EFI_CERT_RSA2048_SHA1_GUID,   0, 256           },
-  { EFI_CERT_X509_GUID,           0, ((UINT32) ~0) },
-  { EFI_CERT_SHA224_GUID,         0, 28            },
-  { EFI_CERT_SHA384_GUID,         0, 48            },
-  { EFI_CERT_SHA512_GUID,         0, 64            },
-  { EFI_CERT_X509_SHA256_GUID,    0, 48            },
-  { EFI_CERT_X509_SHA384_GUID,    0, 64            },
-  { EFI_CERT_X509_SHA512_GUID,    0, 80            }
+  // {SigType,                       SigHeaderSize, SigOwnerSize,       SigDataSize  }
+  { EFI_CERT_SHA256_GUID,         0, sizeof (EFI_GUID), 32            },
+  { EFI_CERT_RSA2048_GUID,        0, sizeof (EFI_GUID), 256           },
+  { EFI_CERT_RSA2048_SHA256_GUID, 0, sizeof (EFI_GUID), 256           },
+  { EFI_CERT_SHA1_GUID,           0, sizeof (EFI_GUID), 20            },
+  { EFI_CERT_RSA2048_SHA1_GUID,   0, sizeof (EFI_GUID), 256           },
+  { EFI_CERT_X509_GUID,           0, sizeof (EFI_GUID), ((UINT32) ~0) },
+  { EFI_CERT_SHA224_GUID,         0, sizeof (EFI_GUID), 28            },
+  { EFI_CERT_SHA384_GUID,         0, sizeof (EFI_GUID), 48            },
+  { EFI_CERT_SHA512_GUID,         0, sizeof (EFI_GUID), 64            },
+  { EFI_CERT_X509_SHA256_GUID,    0, sizeof (EFI_GUID), 48            },
+  { EFI_CERT_X509_SHA384_GUID,    0, sizeof (EFI_GUID), 64            },
+  { EFI_CERT_X509_SHA512_GUID,    0, sizeof (EFI_GUID), 80            },
+  { EFI_CERT_V2_X509_GUID,        0, 0,                 ((UINT32) ~0) },
+  { EFI_CERT_V2_SHA256_GUID,      0, 0,                 32            },
+  { EFI_CERT_V2_SHA384_GUID,      0, 0,                 48            },
+  { EFI_CERT_V2_SHA512_GUID,      0, 0,                 64            },
+  { EFI_CERT_V2_X509_SHA256_GUID, 0, 0,                 32            },
+  { EFI_CERT_V2_X509_SHA384_GUID, 0, 0,                 48            },
+  { EFI_CERT_V2_X509_SHA512_GUID, 0, 0,                 64            }
 };
 
 /**
@@ -524,10 +554,11 @@ CheckSignatureListFormat (
   EFI_SIGNATURE_LIST  *SigList;
   UINTN               SigDataSize;
   UINT32              Index;
-  UINT32              SigCount;
+  UINTN               SigCount;
+  UINTN               ListDataSize;
+  UINTN               CertIndex;
   BOOLEAN             IsPk;
-  VOID                *RsaContext;
-  EFI_SIGNATURE_DATA  *CertData;
+  UINT8               *CertData;
   UINTN               CertLen;
 
   if (DataSize == 0) {
@@ -551,21 +582,38 @@ CheckSignatureListFormat (
   SigCount    = 0;
   SigList     = (EFI_SIGNATURE_LIST *)Data;
   SigDataSize = DataSize;
-  RsaContext  = NULL;
 
   //
   // Walk through the input signature list and check the data format.
   // If any signature is incorrectly formed, the whole check will fail.
   //
-  while ((SigDataSize > 0) && (SigDataSize >= (UINTN)SigList->SignatureListSize)) {
+  while (SigDataSize > 0) {
+    if ((SigDataSize < sizeof (EFI_SIGNATURE_LIST)) ||
+        (SigList->SignatureListSize < sizeof (EFI_SIGNATURE_LIST)) ||
+        (SigList->SignatureListSize > SigDataSize) ||
+        (SigList->SignatureHeaderSize > SigList->SignatureListSize - sizeof (EFI_SIGNATURE_LIST)) ||
+        (SigList->SignatureSize == 0))
+    {
+      return EFI_INVALID_PARAMETER;
+    }
+
+    ListDataSize = SigList->SignatureListSize - sizeof (EFI_SIGNATURE_LIST) - SigList->SignatureHeaderSize;
+    if ((ListDataSize % SigList->SignatureSize) != 0) {
+      return EFI_INVALID_PARAMETER;
+    }
+
     for (Index = 0; Index < (sizeof (mSupportSigItem) / sizeof (EFI_SIGNATURE_ITEM)); Index++ ) {
       if (CompareGuid (&SigList->SignatureType, &mSupportSigItem[Index].SigType)) {
         //
-        // The value of SignatureSize should always be 16 (size of SignatureOwner
-        // component) add the data length according to signature type.
+        // SignatureSize includes the V1 SignatureOwner when the selected
+        // signature-list format defines one.
         //
+        if (SigList->SignatureSize < mSupportSigItem[Index].SigOwnerSize) {
+          return EFI_INVALID_PARAMETER;
+        }
+
         if ((mSupportSigItem[Index].SigDataSize != ((UINT32) ~0)) &&
-            ((SigList->SignatureSize - sizeof (EFI_GUID)) != mSupportSigItem[Index].SigDataSize))
+            ((SigList->SignatureSize - mSupportSigItem[Index].SigOwnerSize) != mSupportSigItem[Index].SigDataSize))
         {
           return EFI_INVALID_PARAMETER;
         }
@@ -587,33 +635,42 @@ CheckSignatureListFormat (
       return EFI_INVALID_PARAMETER;
     }
 
-    if (CompareGuid (&SigList->SignatureType, &gEfiCertX509Guid)) {
-      //
-      // Try to retrieve the RSA public key from the X.509 certificate.
-      // If this operation fails, it's not a valid certificate.
-      //
-      CertData   = (EFI_SIGNATURE_DATA *)((UINT8 *)SigList + sizeof (EFI_SIGNATURE_LIST) + SigList->SignatureHeaderSize);
-      CertLen    = SigList->SignatureSize - sizeof (EFI_GUID);
-      RsaContext = NULL;
-      if ((CertLen > 0) && !RsaGetPublicKeyFromX509 (CertData->SignatureData, CertLen, &RsaContext)) {
+    if (CompareGuid (&SigList->SignatureType, &gEfiCertX509Guid) ||
+        CompareGuid (&SigList->SignatureType, &gEfiCertV2X509Guid))
+    {
+      // V2 X.509 requires exactly one certificate per signature list.
+      if (CompareGuid (&SigList->SignatureType, &gEfiCertV2X509Guid) &&
+          (ListDataSize != SigList->SignatureSize))
+      {
+        DEBUG ((DEBUG_ERROR, "CheckSignatureListFormat - V2 X509 list must contain one certificate\n"));
         return EFI_INVALID_PARAMETER;
       }
 
-      RsaFree (RsaContext);
+      //
+      // Verify every certificate, excluding the owner only in the V1 format.
+      //
+      CertData = (UINT8 *)SigList + sizeof (EFI_SIGNATURE_LIST) + SigList->SignatureHeaderSize;
+      CertLen  = SigList->SignatureSize - mSupportSigItem[Index].SigOwnerSize;
+
+      if ((CertLen == 0) || (ListDataSize == 0)) {
+        DEBUG ((DEBUG_ERROR, "CheckSignatureListFormat - empty X509 certificate or list\n"));
+        return EFI_INVALID_PARAMETER;
+      }
+
+      for (CertIndex = 0; CertIndex < ListDataSize / SigList->SignatureSize; CertIndex++) {
+        if (!X509IsPublicKeySupported (CertData + mSupportSigItem[Index].SigOwnerSize, CertLen)) {
+          DEBUG ((DEBUG_ERROR, "CheckSignatureListFormat - X509 public key unsupported\n"));
+          return EFI_INVALID_PARAMETER;
+        }
+
+        CertData += SigList->SignatureSize;
+      }
     }
 
-    if ((SigList->SignatureListSize - sizeof (EFI_SIGNATURE_LIST) - SigList->SignatureHeaderSize) % SigList->SignatureSize != 0) {
-      return EFI_INVALID_PARAMETER;
-    }
-
-    SigCount += (SigList->SignatureListSize - sizeof (EFI_SIGNATURE_LIST) - SigList->SignatureHeaderSize) / SigList->SignatureSize;
+    SigCount += ListDataSize / SigList->SignatureSize;
 
     SigDataSize -= SigList->SignatureListSize;
     SigList      = (EFI_SIGNATURE_LIST *)((UINT8 *)SigList + SigList->SignatureListSize);
-  }
-
-  if (((UINTN)SigList - (UINTN)Data) != DataSize) {
-    return EFI_INVALID_PARAMETER;
   }
 
   if (IsPk && (SigCount > 1)) {
@@ -860,7 +917,7 @@ ProcessVarWithKek (
       ((Attributes & EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS) == 0))
   {
     //
-    // DB, DBX and DBT should set EFI_VARIABLE_NON_VOLATILE attribute and should be a time-based
+    // KEK, DB, DBX and DBT should set EFI_VARIABLE_NON_VOLATILE attribute and should be a time-based
     // authenticated variable.
     //
     return EFI_INVALID_PARAMETER;
@@ -2230,6 +2287,11 @@ VerifyTimeBasedPayload (
     if (HashAlgId >= (sizeof (mHashInfo) / sizeof (EFI_HASH_INFO))) {
       return EFI_SECURITY_VIOLATION;
     }
+  }
+
+  if (CmsGetSignerInfoNum (SigData, SigDataSize) != 1) {
+    DEBUG ((DEBUG_ERROR, "[VerifyTimeBasedPayload] Only one SignerInfo shall be present\n"));
+    return EFI_SECURITY_VIOLATION;
   }
 
   //

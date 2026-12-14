@@ -70,6 +70,18 @@ extern TEST_DESC  mPkcs5Test[];
 extern UINTN      mAuthenticodeTestNum;
 extern TEST_DESC  mAuthenticodeTest[];
 
+extern UINTN      mAuthenticodeVerifyExTestNum;
+extern TEST_DESC  mAuthenticodeVerifyExTest[];
+
+extern UINTN      mTrustAnchorTestNum;
+extern TEST_DESC  mTrustAnchorTest[];
+
+extern UINTN      mAuthenticodeHashAlgorithmTestNum;
+extern TEST_DESC  mAuthenticodeHashAlgorithmTest[];
+
+extern UINTN      mHashAllByGuidTestNum;
+extern TEST_DESC  mHashAllByGuidTest[];
+
 extern UINTN      mImageTimestampTestNum;
 extern TEST_DESC  mImageTimestampTest[];
 
@@ -113,6 +125,16 @@ extern TEST_DESC  mX509Test[];
 
 extern UINTN      mPkcs7ContentTestNum;
 extern TEST_DESC  mPkcs7ContentTest[];
+
+extern UINTN      mCryptoOpCapabilityTestNum;
+extern TEST_DESC  mCryptoOpCapabilityTest[];
+
+/** Validates provider-independent capability arrays, including empty sets. **/
+UNIT_TEST_STATUS
+EFIAPI
+TestCryptoOpCapabilityArrays (
+  IN UNIT_TEST_CONTEXT  Context
+  );
 
 //
 // Test Case only for MbedTls.

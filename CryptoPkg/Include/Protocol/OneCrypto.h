@@ -5,8 +5,8 @@
   Copyright (C) Microsoft Corporation. All rights reserved.
   SPDX-License-Identifier: BSD-2-Clause-Patent
 
-  UPDATED: 2025-Nov-11
-  VERSION: 1.0
+  UPDATED: 2026-Nov-12
+  VERSION: 1.1
 
   ============================================================================
   IMPORTANT: PLATFORM CODE SHOULD NOT USE THIS PROTOCOL DIRECTLY
@@ -52,10 +52,10 @@ extern EFI_GUID  gOneCryptoProtocolGuid;
 **/
 
 // =============================================================================
-// Protocol version: 1.0
+// Protocol version: 1.1
 // =============================================================================
 #define ONE_CRYPTO_VERSION_MAJOR  1ULL
-#define ONE_CRYPTO_VERSION_MINOR  0ULL
+#define ONE_CRYPTO_VERSION_MINOR  1ULL
 
 // ============================================================================
 // Typedef Declarations
@@ -1117,6 +1117,22 @@ typedef BOOLEAN (EFIAPI *ONE_CRYPTO_SM3_HASH_ALL)(
   IN   CONST VOID  *Data,
   IN   UINTN       DataSize,
   OUT  UINT8       *HashValue
+  );
+
+/**
+  Compute the digest of a buffer using a generic hash-algorithm GUID.
+
+  See BaseCryptLib.h HashAllByGuid() for the full contract.
+
+  @since 1.1
+  @ingroup Hash
+**/
+typedef EFI_STATUS (EFIAPI *ONE_CRYPTO_HASH_ALL_BY_GUID)(
+  IN  CONST EFI_GUID  *HashType,
+  IN  CONST VOID      *Buffer,
+  IN  UINTN           BufferSize,
+  OUT UINT8           *Digest,
+  OUT UINTN           *DigestSize
   );
 
 /** @} */
@@ -2307,6 +2323,49 @@ typedef BOOLEAN (EFIAPI *ONE_CRYPTO_PKCS7_VERIFY)(
   IN  UINTN        CertLength,
   IN  CONST UINT8  *InData,
   IN  UINTN        DataLength
+  );
+
+/**
+  Get the number of SignerInfo structures in a PKCS#7/CMS SignedData structure.
+
+  If P7Data is NULL, then return 0.
+  If P7Length is 0, then return 0.
+  If this interface is not supported, then return 0.
+
+  @param[in]  P7Data    Pointer to the PKCS#7/CMS message.
+  @param[in]  P7Length  Length of the PKCS#7/CMS message in bytes.
+
+  @retval  >0  Number of SignerInfo structures.
+  @retval  0   Error or no SignerInfo found.
+
+  @since 1.1
+  @ingroup PKCS
+**/
+typedef UINTN (EFIAPI *ONE_CRYPTO_CMS_GET_SIGNER_INFO_NUM)(
+  IN  CONST UINT8  *P7Data,
+  IN  UINTN        P7Length
+  );
+
+/**
+  Verify a PKCS#7/CMS SignedData structure and optionally return the verified
+  signer certificate chain in EFI_CERT_STACK form.
+
+  Uses the CmsVerify() allocation and error contract in BaseCryptLib.h.
+  Both optional outputs must be supplied together. Only a verified chain is
+  returned; the caller releases it with FreePool().
+
+  @since 1.1
+  @ingroup PKCS
+**/
+typedef BOOLEAN (EFIAPI *ONE_CRYPTO_CMS_VERIFY)(
+  IN  CONST UINT8  *P7Data,
+  IN  UINTN        P7Length,
+  IN  CONST UINT8  *TrustedCert,
+  IN  UINTN        CertLength,
+  IN  CONST UINT8  *InData,
+  IN  UINTN        DataLength,
+  OUT UINT8        **SignerChain      OPTIONAL,
+  OUT UINTN        *SignerChainSize   OPTIONAL
   );
 
 /**
@@ -3871,6 +3930,18 @@ typedef BOOLEAN (EFIAPI *ONE_CRYPTO_X509_GET_SIGNATURE_ALGORITHM)(
   );
 
 /**
+  Report whether the subject public-key algorithm in Cert is supported.
+  See BaseCryptLib.h X509IsPublicKeySupported().
+
+  @since 1.1
+  @ingroup X509
+**/
+typedef BOOLEAN (EFIAPI *ONE_CRYPTO_X509_IS_PUBLIC_KEY_SUPPORTED)(
+  IN CONST UINT8  *Cert,
+  IN UINTN        CertSize
+  );
+
+/**
   Retrieve the Extended Key Usage from one X.509 certificate.
 
   @param[in]      Cert             Pointer to the DER-encoded X509 certificate.
@@ -5211,6 +5282,145 @@ EFI_STATUS
   IN OUT UINTN   *BufferSize
   );
 
+/**
+  Locate, in a PKCS#7 SignedData blob, the X.509 certificate whose
+  TBSCertificate digest matches a caller-supplied hash, and return that
+  certificate as a newly allocated DER-encoded buffer.
+
+  TbsHashAlgorithm identifies SHA-1, SHA-256, SHA-384, or SHA-512 by its
+  generic EFI hash algorithm GUID. TbsCertHashSize must match its digest size.
+
+  CacheHandle is an optional caller-managed cache pointer:
+    - If CacheHandle is NULL, no caching is performed.
+    - If *CacheHandle is NULL, a new cache is allocated; the caller
+      releases it with ONE_CRYPTO_FREE_TRUST_ANCHOR_X509_CACHE.
+
+  @param[in,out] CacheHandle        Optional cache handle pointer.
+  @param[in]     TbsHashAlgorithm   Generic EFI hash algorithm GUID for TbsCertHash.
+  @param[in]     TbsCertHash        Pointer to the target TBSCertificate
+                                    digest bytes.
+  @param[in]     TbsCertHashSize    Length of TbsCertHash in bytes.
+  @param[in]     AuthData           Pointer to the PKCS#7 SignedData
+                                    blob (DER-encoded).
+  @param[in]     AuthDataSize       Size of AuthData in bytes.
+  @param[out]    TrustAnchorX509    Receives a newly allocated buffer
+                                    holding the matching X.509 cert in
+                                    DER form. Caller frees with
+                                    FreePool().
+  @param[out]    TrustAnchorX509Size Receives the certificate length.
+
+  @retval EFI_SUCCESS            A matching certificate was found.
+  @retval EFI_NOT_FOUND          No certificate matched.
+  @retval EFI_INVALID_PARAMETER  Bad parameter or malformed AuthData.
+  @retval EFI_OUT_OF_RESOURCES   Memory allocation failed.
+  @retval EFI_UNSUPPORTED        Hash algorithm or interface not supported.
+
+  @since 1.1
+  @ingroup PKCS
+**/
+typedef EFI_STATUS (EFIAPI *ONE_CRYPTO_GET_TRUST_ANCHOR_X509_FROM_AUTH_DATA)(
+  IN OUT VOID         **CacheHandle  OPTIONAL,
+  IN  CONST EFI_GUID  *TbsHashAlgorithm,
+  IN  CONST UINT8     *TbsCertHash,
+  IN  UINTN           TbsCertHashSize,
+  IN  CONST UINT8     *AuthData,
+  IN  UINTN           AuthDataSize,
+  OUT UINT8           **TrustAnchorX509,
+  OUT UINTN           *TrustAnchorX509Size
+  );
+
+/**
+  Release a trust-anchor cache previously allocated by
+  ONE_CRYPTO_GET_TRUST_ANCHOR_X509_FROM_AUTH_DATA.
+
+  @param[in]  CacheHandle  Cache handle, or NULL.
+
+  @since 1.1
+  @ingroup PKCS
+**/
+typedef VOID (EFIAPI *ONE_CRYPTO_FREE_TRUST_ANCHOR_X509_CACHE)(
+  IN  VOID  *CacheHandle  OPTIONAL
+  );
+
+/**
+  AuthenticodeVerifyEx protocol prototype - verify a PE/COFF Authenticode
+  signature and optionally return the verified signer chain. See
+  BaseCryptLib.h AuthenticodeVerifyEx() for the full contract.
+
+  @since 1.1
+  @ingroup PKCS
+**/
+typedef EFI_STATUS (EFIAPI *ONE_CRYPTO_AUTHENTICODE_VERIFY_EX)(
+  IN  CONST UINT8  *AuthData,
+  IN  UINTN        AuthDataSize,
+  IN  CONST UINT8  *TrustedCert,
+  IN  UINTN        CertSize,
+  IN  CONST UINT8  *ImageHash,
+  IN  UINTN        HashSize,
+  OUT UINT8        **CertChain      OPTIONAL,
+  OUT UINTN        *CertChainSize   OPTIONAL
+  );
+
+/**
+  Determine the image-hash algorithm used by an Authenticode signature.
+
+  Parses the PKCS#7 SignedData blob's SpcIndirectDataContent
+  (OID 1.3.6.1.4.1.311.2.1.4) and reads the digestAlgorithm of its
+  embedded messageDigest DigestInfo, mapping it to the corresponding
+  generic hash-algorithm GUID.
+
+  Caution: AuthData is untrusted. The ASN.1 DER is parsed with
+  bounds-checked length decoding to avoid out-of-bounds reads.
+
+  @param[in]   AuthData      Pointer to the PKCS#7 SignedData blob.
+  @param[in]   AuthDataSize  Size of AuthData in bytes.
+  @param[out]  HashType      On success, receives the hash-algorithm
+                             GUID identifying the digest algorithm.
+
+  @retval EFI_SUCCESS            The hash algorithm was identified.
+  @retval EFI_INVALID_PARAMETER  Bad parameter or malformed AuthData.
+  @retval EFI_UNSUPPORTED        Unrecognized digest algorithm, or
+                                 interface not supported.
+
+  @since 1.1
+  @ingroup PKCS
+**/
+typedef EFI_STATUS (EFIAPI *ONE_CRYPTO_GET_AUTHENTICODE_HASH_ALGORITHM)(
+  IN  CONST UINT8  *AuthData,
+  IN  UINTN        AuthDataSize,
+  OUT EFI_GUID     *HashType
+  );
+
+/**
+  Returns provider algorithm capabilities for one cryptographic operation.
+
+  Uses the GetCryptoOpCapability() allocation and status contract. The returned
+  array and its NUL-terminated dotted-decimal OID strings share one allocation,
+  which the caller releases once with FreePool(). An empty supported set
+  returns EFI_SUCCESS, a NULL array, and zero count. On error, every non-NULL
+  output argument is cleared; no allocation is returned.
+
+  @param[in]  OpIdGuid         GUID identifying the crypto operation.
+  @param[out] Capabilities     Receives the caller-owned capability array.
+  @param[out] CapabilityCount  Receives the number of array elements.
+
+  @retval EFI_SUCCESS            The query succeeded, possibly with an empty set.
+  @retval EFI_NOT_FOUND          The provider does not implement OpIdGuid.
+  @retval EFI_UNSUPPORTED        The provider does not expose capability reporting.
+  @retval EFI_OUT_OF_RESOURCES   The capability array could not be allocated.
+  @retval EFI_INVALID_PARAMETER  Any argument is NULL.
+
+  @since 1.1
+  @ingroup Info
+**/
+typedef
+EFI_STATUS
+(EFIAPI *ONE_CRYPTO_GET_CRYPTO_OP_CAPABILITY)(
+  IN  CONST EFI_GUID            *OpIdGuid,
+  OUT BASE_CRYPT_OP_CAPABILITY  **Capabilities,
+  OUT UINTN                     *CapabilityCount
+  );
+
 /** @} */
 
 // =============================================================================
@@ -5229,6 +5439,7 @@ EFI_STATUS
 
   Supports functions from versions:
    - 1.0
+   - 1.1
 
   @since 1.0
   @ingroup OneCryptoProtocol
@@ -5241,236 +5452,250 @@ typedef struct _ONE_CRYPTO_PROTOCOL {
   // Minor - Functions added to the end of this structure
   //
   // ---------------------------------------------------------------------------
-  UINT16                                            Major;
-  UINT16                                            Minor;
+  UINT16                                             Major;
+  UINT16                                             Minor;
 
   /// v1.0 HMAC --------------------------------------------------------------
-  ONE_CRYPTO_HMAC_SHA256_NEW                        HmacSha256New;
-  ONE_CRYPTO_HMAC_SHA256_FREE                       HmacSha256Free;
-  ONE_CRYPTO_HMAC_SHA256_SET_KEY                    HmacSha256SetKey;
-  ONE_CRYPTO_HMAC_SHA256_DUPLICATE                  HmacSha256Duplicate;
-  ONE_CRYPTO_HMAC_SHA256_UPDATE                     HmacSha256Update;
-  ONE_CRYPTO_HMAC_SHA256_FINAL                      HmacSha256Final;
-  ONE_CRYPTO_HMAC_SHA256_ALL                        HmacSha256All;
-  ONE_CRYPTO_HMAC_SHA384_NEW                        HmacSha384New;
-  ONE_CRYPTO_HMAC_SHA384_FREE                       HmacSha384Free;
-  ONE_CRYPTO_HMAC_SHA384_SET_KEY                    HmacSha384SetKey;
-  ONE_CRYPTO_HMAC_SHA384_DUPLICATE                  HmacSha384Duplicate;
-  ONE_CRYPTO_HMAC_SHA384_UPDATE                     HmacSha384Update;
-  ONE_CRYPTO_HMAC_SHA384_FINAL                      HmacSha384Final;
-  ONE_CRYPTO_HMAC_SHA384_ALL                        HmacSha384All;
+  ONE_CRYPTO_HMAC_SHA256_NEW                         HmacSha256New;
+  ONE_CRYPTO_HMAC_SHA256_FREE                        HmacSha256Free;
+  ONE_CRYPTO_HMAC_SHA256_SET_KEY                     HmacSha256SetKey;
+  ONE_CRYPTO_HMAC_SHA256_DUPLICATE                   HmacSha256Duplicate;
+  ONE_CRYPTO_HMAC_SHA256_UPDATE                      HmacSha256Update;
+  ONE_CRYPTO_HMAC_SHA256_FINAL                       HmacSha256Final;
+  ONE_CRYPTO_HMAC_SHA256_ALL                         HmacSha256All;
+  ONE_CRYPTO_HMAC_SHA384_NEW                         HmacSha384New;
+  ONE_CRYPTO_HMAC_SHA384_FREE                        HmacSha384Free;
+  ONE_CRYPTO_HMAC_SHA384_SET_KEY                     HmacSha384SetKey;
+  ONE_CRYPTO_HMAC_SHA384_DUPLICATE                   HmacSha384Duplicate;
+  ONE_CRYPTO_HMAC_SHA384_UPDATE                      HmacSha384Update;
+  ONE_CRYPTO_HMAC_SHA384_FINAL                       HmacSha384Final;
+  ONE_CRYPTO_HMAC_SHA384_ALL                         HmacSha384All;
   /// v1.0 Hash --------------------------------------------------------------
-  ONE_CRYPTO_MD5_GET_CONTEXT_SIZE                   Md5GetContextSize;
-  ONE_CRYPTO_MD5_INIT                               Md5Init;
-  ONE_CRYPTO_MD5_UPDATE                             Md5Update;
-  ONE_CRYPTO_MD5_FINAL                              Md5Final;
-  ONE_CRYPTO_MD5_HASH_ALL                           Md5HashAll;
-  ONE_CRYPTO_MD5_DUPLICATE                          Md5Duplicate;
-  ONE_CRYPTO_SHA1_GET_CONTEXT_SIZE                  Sha1GetContextSize;
-  ONE_CRYPTO_SHA1_INIT                              Sha1Init;
-  ONE_CRYPTO_SHA1_UPDATE                            Sha1Update;
-  ONE_CRYPTO_SHA1_FINAL                             Sha1Final;
-  ONE_CRYPTO_SHA1_HASH_ALL                          Sha1HashAll;
-  ONE_CRYPTO_SHA1_DUPLICATE                         Sha1Duplicate;
-  ONE_CRYPTO_SHA256_GET_CONTEXT_SIZE                Sha256GetContextSize;
-  ONE_CRYPTO_SHA256_INIT                            Sha256Init;
-  ONE_CRYPTO_SHA256_UPDATE                          Sha256Update;
-  ONE_CRYPTO_SHA256_FINAL                           Sha256Final;
-  ONE_CRYPTO_SHA256_HASH_ALL                        Sha256HashAll;
-  ONE_CRYPTO_SHA256_DUPLICATE                       Sha256Duplicate;
-  ONE_CRYPTO_SHA384_GET_CONTEXT_SIZE                Sha384GetContextSize;
-  ONE_CRYPTO_SHA384_INIT                            Sha384Init;
-  ONE_CRYPTO_SHA384_DUPLICATE                       Sha384Duplicate;
-  ONE_CRYPTO_SHA384_UPDATE                          Sha384Update;
-  ONE_CRYPTO_SHA384_FINAL                           Sha384Final;
-  ONE_CRYPTO_SHA384_HASH_ALL                        Sha384HashAll;
-  ONE_CRYPTO_SHA512_GET_CONTEXT_SIZE                Sha512GetContextSize;
-  ONE_CRYPTO_SHA512_INIT                            Sha512Init;
-  ONE_CRYPTO_SHA512_DUPLICATE                       Sha512Duplicate;
-  ONE_CRYPTO_SHA512_UPDATE                          Sha512Update;
-  ONE_CRYPTO_SHA512_FINAL                           Sha512Final;
-  ONE_CRYPTO_SHA512_HASH_ALL                        Sha512HashAll;
-  ONE_CRYPTO_SM3_GET_CONTEXT_SIZE                   Sm3GetContextSize;
-  ONE_CRYPTO_SM3_INIT                               Sm3Init;
-  ONE_CRYPTO_SM3_DUPLICATE                          Sm3Duplicate;
-  ONE_CRYPTO_SM3_UPDATE                             Sm3Update;
-  ONE_CRYPTO_SM3_FINAL                              Sm3Final;
-  ONE_CRYPTO_SM3_HASH_ALL                           Sm3HashAll;
+  ONE_CRYPTO_MD5_GET_CONTEXT_SIZE                    Md5GetContextSize;
+  ONE_CRYPTO_MD5_INIT                                Md5Init;
+  ONE_CRYPTO_MD5_UPDATE                              Md5Update;
+  ONE_CRYPTO_MD5_FINAL                               Md5Final;
+  ONE_CRYPTO_MD5_HASH_ALL                            Md5HashAll;
+  ONE_CRYPTO_MD5_DUPLICATE                           Md5Duplicate;
+  ONE_CRYPTO_SHA1_GET_CONTEXT_SIZE                   Sha1GetContextSize;
+  ONE_CRYPTO_SHA1_INIT                               Sha1Init;
+  ONE_CRYPTO_SHA1_UPDATE                             Sha1Update;
+  ONE_CRYPTO_SHA1_FINAL                              Sha1Final;
+  ONE_CRYPTO_SHA1_HASH_ALL                           Sha1HashAll;
+  ONE_CRYPTO_SHA1_DUPLICATE                          Sha1Duplicate;
+  ONE_CRYPTO_SHA256_GET_CONTEXT_SIZE                 Sha256GetContextSize;
+  ONE_CRYPTO_SHA256_INIT                             Sha256Init;
+  ONE_CRYPTO_SHA256_UPDATE                           Sha256Update;
+  ONE_CRYPTO_SHA256_FINAL                            Sha256Final;
+  ONE_CRYPTO_SHA256_HASH_ALL                         Sha256HashAll;
+  ONE_CRYPTO_SHA256_DUPLICATE                        Sha256Duplicate;
+  ONE_CRYPTO_SHA384_GET_CONTEXT_SIZE                 Sha384GetContextSize;
+  ONE_CRYPTO_SHA384_INIT                             Sha384Init;
+  ONE_CRYPTO_SHA384_DUPLICATE                        Sha384Duplicate;
+  ONE_CRYPTO_SHA384_UPDATE                           Sha384Update;
+  ONE_CRYPTO_SHA384_FINAL                            Sha384Final;
+  ONE_CRYPTO_SHA384_HASH_ALL                         Sha384HashAll;
+  ONE_CRYPTO_SHA512_GET_CONTEXT_SIZE                 Sha512GetContextSize;
+  ONE_CRYPTO_SHA512_INIT                             Sha512Init;
+  ONE_CRYPTO_SHA512_DUPLICATE                        Sha512Duplicate;
+  ONE_CRYPTO_SHA512_UPDATE                           Sha512Update;
+  ONE_CRYPTO_SHA512_FINAL                            Sha512Final;
+  ONE_CRYPTO_SHA512_HASH_ALL                         Sha512HashAll;
+  ONE_CRYPTO_SM3_GET_CONTEXT_SIZE                    Sm3GetContextSize;
+  ONE_CRYPTO_SM3_INIT                                Sm3Init;
+  ONE_CRYPTO_SM3_DUPLICATE                           Sm3Duplicate;
+  ONE_CRYPTO_SM3_UPDATE                              Sm3Update;
+  ONE_CRYPTO_SM3_FINAL                               Sm3Final;
+  ONE_CRYPTO_SM3_HASH_ALL                            Sm3HashAll;
   /// v1.0 AES ---------------------------------------------------------------
-  ONE_CRYPTO_AES_GET_CONTEXT_SIZE                   AesGetContextSize;
-  ONE_CRYPTO_AES_INIT                               AesInit;
-  ONE_CRYPTO_AES_CBC_ENCRYPT                        AesCbcEncrypt;
-  ONE_CRYPTO_AES_CBC_DECRYPT                        AesCbcDecrypt;
-  ONE_CRYPTO_AEAD_AES_GCM_ENCRYPT                   AeadAesGcmEncrypt;
-  ONE_CRYPTO_AEAD_AES_GCM_DECRYPT                   AeadAesGcmDecrypt;
+  ONE_CRYPTO_AES_GET_CONTEXT_SIZE                    AesGetContextSize;
+  ONE_CRYPTO_AES_INIT                                AesInit;
+  ONE_CRYPTO_AES_CBC_ENCRYPT                         AesCbcEncrypt;
+  ONE_CRYPTO_AES_CBC_DECRYPT                         AesCbcDecrypt;
+  ONE_CRYPTO_AEAD_AES_GCM_ENCRYPT                    AeadAesGcmEncrypt;
+  ONE_CRYPTO_AEAD_AES_GCM_DECRYPT                    AeadAesGcmDecrypt;
   /// v1.0 BN ----------------------------------------------------------------
-  ONE_CRYPTO_BIG_NUM_INIT                           BigNumInit;
-  ONE_CRYPTO_BIG_NUM_FROM_BIN                       BigNumFromBin;
-  ONE_CRYPTO_BIG_NUM_TO_BIN                         BigNumToBin;
-  ONE_CRYPTO_BIG_NUM_FREE                           BigNumFree;
-  ONE_CRYPTO_BIG_NUM_ADD                            BigNumAdd;
-  ONE_CRYPTO_BIG_NUM_SUB                            BigNumSub;
-  ONE_CRYPTO_BIG_NUM_MOD                            BigNumMod;
-  ONE_CRYPTO_BIG_NUM_EXP_MOD                        BigNumExpMod;
-  ONE_CRYPTO_BIG_NUM_INVERSE_MOD                    BigNumInverseMod;
-  ONE_CRYPTO_BIG_NUM_DIV                            BigNumDiv;
-  ONE_CRYPTO_BIG_NUM_MUL_MOD                        BigNumMulMod;
-  ONE_CRYPTO_BIG_NUM_CMP                            BigNumCmp;
-  ONE_CRYPTO_BIG_NUM_BITS                           BigNumBits;
-  ONE_CRYPTO_BIG_NUM_BYTES                          BigNumBytes;
-  ONE_CRYPTO_BIG_NUM_IS_WORD                        BigNumIsWord;
-  ONE_CRYPTO_BIG_NUM_IS_ODD                         BigNumIsOdd;
-  ONE_CRYPTO_BIG_NUM_COPY                           BigNumCopy;
-  ONE_CRYPTO_BIG_NUM_VALUE_ONE                      BigNumValueOne;
-  ONE_CRYPTO_BIG_NUM_R_SHIFT                        BigNumRShift;
-  ONE_CRYPTO_BIG_NUM_CONST_TIME                     BigNumConstTime;
-  ONE_CRYPTO_BIG_NUM_SQR_MOD                        BigNumSqrMod;
-  ONE_CRYPTO_BIG_NUM_NEW_CONTEXT                    BigNumNewContext;
-  ONE_CRYPTO_BIG_NUM_CONTEXT_FREE                   BigNumContextFree;
-  ONE_CRYPTO_BIG_NUM_SET_UINT                       BigNumSetUint;
-  ONE_CRYPTO_BIG_NUM_ADD_MOD                        BigNumAddMod;
+  ONE_CRYPTO_BIG_NUM_INIT                            BigNumInit;
+  ONE_CRYPTO_BIG_NUM_FROM_BIN                        BigNumFromBin;
+  ONE_CRYPTO_BIG_NUM_TO_BIN                          BigNumToBin;
+  ONE_CRYPTO_BIG_NUM_FREE                            BigNumFree;
+  ONE_CRYPTO_BIG_NUM_ADD                             BigNumAdd;
+  ONE_CRYPTO_BIG_NUM_SUB                             BigNumSub;
+  ONE_CRYPTO_BIG_NUM_MOD                             BigNumMod;
+  ONE_CRYPTO_BIG_NUM_EXP_MOD                         BigNumExpMod;
+  ONE_CRYPTO_BIG_NUM_INVERSE_MOD                     BigNumInverseMod;
+  ONE_CRYPTO_BIG_NUM_DIV                             BigNumDiv;
+  ONE_CRYPTO_BIG_NUM_MUL_MOD                         BigNumMulMod;
+  ONE_CRYPTO_BIG_NUM_CMP                             BigNumCmp;
+  ONE_CRYPTO_BIG_NUM_BITS                            BigNumBits;
+  ONE_CRYPTO_BIG_NUM_BYTES                           BigNumBytes;
+  ONE_CRYPTO_BIG_NUM_IS_WORD                         BigNumIsWord;
+  ONE_CRYPTO_BIG_NUM_IS_ODD                          BigNumIsOdd;
+  ONE_CRYPTO_BIG_NUM_COPY                            BigNumCopy;
+  ONE_CRYPTO_BIG_NUM_VALUE_ONE                       BigNumValueOne;
+  ONE_CRYPTO_BIG_NUM_R_SHIFT                         BigNumRShift;
+  ONE_CRYPTO_BIG_NUM_CONST_TIME                      BigNumConstTime;
+  ONE_CRYPTO_BIG_NUM_SQR_MOD                         BigNumSqrMod;
+  ONE_CRYPTO_BIG_NUM_NEW_CONTEXT                     BigNumNewContext;
+  ONE_CRYPTO_BIG_NUM_CONTEXT_FREE                    BigNumContextFree;
+  ONE_CRYPTO_BIG_NUM_SET_UINT                        BigNumSetUint;
+  ONE_CRYPTO_BIG_NUM_ADD_MOD                         BigNumAddMod;
   /// v1.0 HKDF --------------------------------------------------------------
-  ONE_CRYPTO_HKDF_SHA256_EXTRACT_AND_EXPAND         HkdfSha256ExtractAndExpand;
-  ONE_CRYPTO_HKDF_SHA256_EXTRACT                    HkdfSha256Extract;
-  ONE_CRYPTO_HKDF_SHA256_EXPAND                     HkdfSha256Expand;
-  ONE_CRYPTO_HKDF_SHA384_EXTRACT_AND_EXPAND         HkdfSha384ExtractAndExpand;
-  ONE_CRYPTO_HKDF_SHA384_EXTRACT                    HkdfSha384Extract;
-  ONE_CRYPTO_HKDF_SHA384_EXPAND                     HkdfSha384Expand;
+  ONE_CRYPTO_HKDF_SHA256_EXTRACT_AND_EXPAND          HkdfSha256ExtractAndExpand;
+  ONE_CRYPTO_HKDF_SHA256_EXTRACT                     HkdfSha256Extract;
+  ONE_CRYPTO_HKDF_SHA256_EXPAND                      HkdfSha256Expand;
+  ONE_CRYPTO_HKDF_SHA384_EXTRACT_AND_EXPAND          HkdfSha384ExtractAndExpand;
+  ONE_CRYPTO_HKDF_SHA384_EXTRACT                     HkdfSha384Extract;
+  ONE_CRYPTO_HKDF_SHA384_EXPAND                      HkdfSha384Expand;
   /// v1.0 PKCS --------------------------------------------------------------
-  ONE_CRYPTO_AUTHENTICODE_VERIFY                    AuthenticodeVerify;
-  ONE_CRYPTO_PKCS1V2_ENCRYPT                        Pkcs1v2Encrypt;
-  ONE_CRYPTO_PKCS1V2_DECRYPT                        Pkcs1v2Decrypt;
-  ONE_CRYPTO_RSA_OAEP_ENCRYPT                       RsaOaepEncrypt;
-  ONE_CRYPTO_RSA_OAEP_DECRYPT                       RsaOaepDecrypt;
-  ONE_CRYPTO_PKCS5_HASH_PASSWORD                    Pkcs5HashPassword;
-  ONE_CRYPTO_PKCS7_GET_SIGNERS                      Pkcs7GetSigners;
-  ONE_CRYPTO_PKCS7_FREE_SIGNERS                     Pkcs7FreeSigners;
-  ONE_CRYPTO_PKCS7_GET_CERTIFICATES_LIST            Pkcs7GetCertificatesList;
-  ONE_CRYPTO_PKCS7_SIGN                             Pkcs7Sign;
-  ONE_CRYPTO_PKCS7_VERIFY                           Pkcs7Verify;
-  ONE_CRYPTO_PKCS7_ENCRYPT                          Pkcs7Encrypt;
-  ONE_CRYPTO_VERIFY_EK_US_IN_PKCS7_SIGNATURE        VerifyEKUsInPkcs7Signature;
-  ONE_CRYPTO_PKCS7_GET_ATTACHED_CONTENT             Pkcs7GetAttachedContent;
+  ONE_CRYPTO_AUTHENTICODE_VERIFY                     AuthenticodeVerify;
+  ONE_CRYPTO_PKCS1V2_ENCRYPT                         Pkcs1v2Encrypt;
+  ONE_CRYPTO_PKCS1V2_DECRYPT                         Pkcs1v2Decrypt;
+  ONE_CRYPTO_RSA_OAEP_ENCRYPT                        RsaOaepEncrypt;
+  ONE_CRYPTO_RSA_OAEP_DECRYPT                        RsaOaepDecrypt;
+  ONE_CRYPTO_PKCS5_HASH_PASSWORD                     Pkcs5HashPassword;
+  ONE_CRYPTO_PKCS7_GET_SIGNERS                       Pkcs7GetSigners;
+  ONE_CRYPTO_PKCS7_FREE_SIGNERS                      Pkcs7FreeSigners;
+  ONE_CRYPTO_PKCS7_GET_CERTIFICATES_LIST             Pkcs7GetCertificatesList;
+  ONE_CRYPTO_PKCS7_SIGN                              Pkcs7Sign;
+  ONE_CRYPTO_PKCS7_VERIFY                            Pkcs7Verify;
+  ONE_CRYPTO_PKCS7_ENCRYPT                           Pkcs7Encrypt;
+  ONE_CRYPTO_VERIFY_EK_US_IN_PKCS7_SIGNATURE         VerifyEKUsInPkcs7Signature;
+  ONE_CRYPTO_PKCS7_GET_ATTACHED_CONTENT              Pkcs7GetAttachedContent;
   /// v1.0 DH ----------------------------------------------------------------
-  ONE_CRYPTO_DH_NEW                                 DhNew;
-  ONE_CRYPTO_DH_FREE                                DhFree;
-  ONE_CRYPTO_DH_GENERATE_PARAMETER                  DhGenerateParameter;
-  ONE_CRYPTO_DH_SET_PARAMETER                       DhSetParameter;
-  ONE_CRYPTO_DH_GENERATE_KEY                        DhGenerateKey;
-  ONE_CRYPTO_DH_COMPUTE_KEY                         DhComputeKey;
+  ONE_CRYPTO_DH_NEW                                  DhNew;
+  ONE_CRYPTO_DH_FREE                                 DhFree;
+  ONE_CRYPTO_DH_GENERATE_PARAMETER                   DhGenerateParameter;
+  ONE_CRYPTO_DH_SET_PARAMETER                        DhSetParameter;
+  ONE_CRYPTO_DH_GENERATE_KEY                         DhGenerateKey;
+  ONE_CRYPTO_DH_COMPUTE_KEY                          DhComputeKey;
   /// v1.0 EC ----------------------------------------------------------------
-  ONE_CRYPTO_EC_GROUP_INIT                          EcGroupInit;
-  ONE_CRYPTO_EC_GROUP_GET_CURVE                     EcGroupGetCurve;
-  ONE_CRYPTO_EC_GROUP_GET_ORDER                     EcGroupGetOrder;
-  ONE_CRYPTO_EC_GROUP_FREE                          EcGroupFree;
-  ONE_CRYPTO_EC_POINT_INIT                          EcPointInit;
-  ONE_CRYPTO_EC_POINT_DE_INIT                       EcPointDeInit;
-  ONE_CRYPTO_EC_POINT_GET_AFFINE_COORDINATES        EcPointGetAffineCoordinates;
-  ONE_CRYPTO_EC_POINT_SET_AFFINE_COORDINATES        EcPointSetAffineCoordinates;
-  ONE_CRYPTO_EC_POINT_ADD                           EcPointAdd;
-  ONE_CRYPTO_EC_POINT_MUL                           EcPointMul;
-  ONE_CRYPTO_EC_POINT_INVERT                        EcPointInvert;
-  ONE_CRYPTO_EC_POINT_IS_ON_CURVE                   EcPointIsOnCurve;
-  ONE_CRYPTO_EC_POINT_IS_AT_INFINITY                EcPointIsAtInfinity;
-  ONE_CRYPTO_EC_POINT_EQUAL                         EcPointEqual;
-  ONE_CRYPTO_EC_POINT_SET_COMPRESSED_COORDINATES    EcPointSetCompressedCoordinates;
-  ONE_CRYPTO_EC_NEW_BY_NID                          EcNewByNid;
-  ONE_CRYPTO_EC_FREE                                EcFree;
-  ONE_CRYPTO_EC_GENERATE_KEY                        EcGenerateKey;
-  ONE_CRYPTO_EC_GET_PUB_KEY                         EcGetPubKey;
-  ONE_CRYPTO_EC_DH_COMPUTE_KEY                      EcDhComputeKey;
-  ONE_CRYPTO_EC_GET_PRIVATE_KEY_FROM_PEM            EcGetPrivateKeyFromPem;
-  ONE_CRYPTO_EC_GET_PUBLIC_KEY_FROM_X509            EcGetPublicKeyFromX509;
-  ONE_CRYPTO_EC_DSA_SIGN                            EcDsaSign;
-  ONE_CRYPTO_EC_DSA_VERIFY                          EcDsaVerify;
+  ONE_CRYPTO_EC_GROUP_INIT                           EcGroupInit;
+  ONE_CRYPTO_EC_GROUP_GET_CURVE                      EcGroupGetCurve;
+  ONE_CRYPTO_EC_GROUP_GET_ORDER                      EcGroupGetOrder;
+  ONE_CRYPTO_EC_GROUP_FREE                           EcGroupFree;
+  ONE_CRYPTO_EC_POINT_INIT                           EcPointInit;
+  ONE_CRYPTO_EC_POINT_DE_INIT                        EcPointDeInit;
+  ONE_CRYPTO_EC_POINT_GET_AFFINE_COORDINATES         EcPointGetAffineCoordinates;
+  ONE_CRYPTO_EC_POINT_SET_AFFINE_COORDINATES         EcPointSetAffineCoordinates;
+  ONE_CRYPTO_EC_POINT_ADD                            EcPointAdd;
+  ONE_CRYPTO_EC_POINT_MUL                            EcPointMul;
+  ONE_CRYPTO_EC_POINT_INVERT                         EcPointInvert;
+  ONE_CRYPTO_EC_POINT_IS_ON_CURVE                    EcPointIsOnCurve;
+  ONE_CRYPTO_EC_POINT_IS_AT_INFINITY                 EcPointIsAtInfinity;
+  ONE_CRYPTO_EC_POINT_EQUAL                          EcPointEqual;
+  ONE_CRYPTO_EC_POINT_SET_COMPRESSED_COORDINATES     EcPointSetCompressedCoordinates;
+  ONE_CRYPTO_EC_NEW_BY_NID                           EcNewByNid;
+  ONE_CRYPTO_EC_FREE                                 EcFree;
+  ONE_CRYPTO_EC_GENERATE_KEY                         EcGenerateKey;
+  ONE_CRYPTO_EC_GET_PUB_KEY                          EcGetPubKey;
+  ONE_CRYPTO_EC_DH_COMPUTE_KEY                       EcDhComputeKey;
+  ONE_CRYPTO_EC_GET_PRIVATE_KEY_FROM_PEM             EcGetPrivateKeyFromPem;
+  ONE_CRYPTO_EC_GET_PUBLIC_KEY_FROM_X509             EcGetPublicKeyFromX509;
+  ONE_CRYPTO_EC_DSA_SIGN                             EcDsaSign;
+  ONE_CRYPTO_EC_DSA_VERIFY                           EcDsaVerify;
   /// v1.0 RSA ---------------------------------------------------------------
-  ONE_CRYPTO_RSA_NEW                                RsaNew;
-  ONE_CRYPTO_RSA_FREE                               RsaFree;
-  ONE_CRYPTO_RSA_SET_KEY                            RsaSetKey;
-  ONE_CRYPTO_RSA_GET_KEY                            RsaGetKey;
-  ONE_CRYPTO_RSA_GENERATE_KEY                       RsaGenerateKey;
-  ONE_CRYPTO_RSA_CHECK_KEY                          RsaCheckKey;
-  ONE_CRYPTO_RSA_PKCS1_SIGN                         RsaPkcs1Sign;
-  ONE_CRYPTO_RSA_PKCS1_VERIFY                       RsaPkcs1Verify;
-  ONE_CRYPTO_RSA_PSS_SIGN                           RsaPssSign;
-  ONE_CRYPTO_RSA_PSS_VERIFY                         RsaPssVerify;
-  ONE_CRYPTO_RSA_GET_PRIVATE_KEY_FROM_PEM           RsaGetPrivateKeyFromPem;
-  ONE_CRYPTO_RSA_GET_PUBLIC_KEY_FROM_X509           RsaGetPublicKeyFromX509;
+  ONE_CRYPTO_RSA_NEW                                 RsaNew;
+  ONE_CRYPTO_RSA_FREE                                RsaFree;
+  ONE_CRYPTO_RSA_SET_KEY                             RsaSetKey;
+  ONE_CRYPTO_RSA_GET_KEY                             RsaGetKey;
+  ONE_CRYPTO_RSA_GENERATE_KEY                        RsaGenerateKey;
+  ONE_CRYPTO_RSA_CHECK_KEY                           RsaCheckKey;
+  ONE_CRYPTO_RSA_PKCS1_SIGN                          RsaPkcs1Sign;
+  ONE_CRYPTO_RSA_PKCS1_VERIFY                        RsaPkcs1Verify;
+  ONE_CRYPTO_RSA_PSS_SIGN                            RsaPssSign;
+  ONE_CRYPTO_RSA_PSS_VERIFY                          RsaPssVerify;
+  ONE_CRYPTO_RSA_GET_PRIVATE_KEY_FROM_PEM            RsaGetPrivateKeyFromPem;
+  ONE_CRYPTO_RSA_GET_PUBLIC_KEY_FROM_X509            RsaGetPublicKeyFromX509;
   /// v1.0 X509 --------------------------------------------------------------
-  ONE_CRYPTO_X509_GET_SUBJECT_NAME                  X509GetSubjectName;
-  ONE_CRYPTO_X509_GET_COMMON_NAME                   X509GetCommonName;
-  ONE_CRYPTO_X509_GET_ORGANIZATION_NAME             X509GetOrganizationName;
-  ONE_CRYPTO_X509_VERIFY_CERT                       X509VerifyCert;
-  ONE_CRYPTO_X509_CONSTRUCT_CERTIFICATE             X509ConstructCertificate;
-  ONE_CRYPTO_X509_CONSTRUCT_CERTIFICATE_STACK_V     X509ConstructCertificateStackV;
-  ONE_CRYPTO_X509_CONSTRUCT_CERTIFICATE_STACK       X509ConstructCertificateStack;
-  ONE_CRYPTO_X509_FREE                              X509Free;
-  ONE_CRYPTO_X509_STACK_FREE                        X509StackFree;
-  ONE_CRYPTO_X509_GET_TBS_CERT                      X509GetTBSCert;
-  ONE_CRYPTO_X509_GET_VERSION                       X509GetVersion;
-  ONE_CRYPTO_X509_GET_SERIAL_NUMBER                 X509GetSerialNumber;
-  ONE_CRYPTO_X509_GET_ISSUER_NAME                   X509GetIssuerName;
-  ONE_CRYPTO_X509_GET_SIGNATURE_ALGORITHM           X509GetSignatureAlgorithm;
-  ONE_CRYPTO_X509_GET_EXTENDED_KEY_USAGE            X509GetExtendedKeyUsage;
-  ONE_CRYPTO_X509_GET_EXTENSION_DATA                X509GetExtensionData;
-  ONE_CRYPTO_X509_GET_VALIDITY                      X509GetValidity;
-  ONE_CRYPTO_X509_FORMAT_DATE_TIME                  X509FormatDateTime;
-  ONE_CRYPTO_X509_GET_KEY_USAGE                     X509GetKeyUsage;
-  ONE_CRYPTO_X509_VERIFY_CERT_CHAIN                 X509VerifyCertChain;
-  ONE_CRYPTO_X509_GET_CERT_FROM_CERT_CHAIN          X509GetCertFromCertChain;
-  ONE_CRYPTO_X509_GET_EXTENDED_BASIC_CONSTRAINTS    X509GetExtendedBasicConstraints;
-  ONE_CRYPTO_ASN1_GET_TAG                           Asn1GetTag;
-  ONE_CRYPTO_X509_COMPARE_DATE_TIME                 X509CompareDateTime;
+  ONE_CRYPTO_X509_GET_SUBJECT_NAME                   X509GetSubjectName;
+  ONE_CRYPTO_X509_GET_COMMON_NAME                    X509GetCommonName;
+  ONE_CRYPTO_X509_GET_ORGANIZATION_NAME              X509GetOrganizationName;
+  ONE_CRYPTO_X509_VERIFY_CERT                        X509VerifyCert;
+  ONE_CRYPTO_X509_CONSTRUCT_CERTIFICATE              X509ConstructCertificate;
+  ONE_CRYPTO_X509_CONSTRUCT_CERTIFICATE_STACK_V      X509ConstructCertificateStackV;
+  ONE_CRYPTO_X509_CONSTRUCT_CERTIFICATE_STACK        X509ConstructCertificateStack;
+  ONE_CRYPTO_X509_FREE                               X509Free;
+  ONE_CRYPTO_X509_STACK_FREE                         X509StackFree;
+  ONE_CRYPTO_X509_GET_TBS_CERT                       X509GetTBSCert;
+  ONE_CRYPTO_X509_GET_VERSION                        X509GetVersion;
+  ONE_CRYPTO_X509_GET_SERIAL_NUMBER                  X509GetSerialNumber;
+  ONE_CRYPTO_X509_GET_ISSUER_NAME                    X509GetIssuerName;
+  ONE_CRYPTO_X509_GET_SIGNATURE_ALGORITHM            X509GetSignatureAlgorithm;
+  ONE_CRYPTO_X509_GET_EXTENDED_KEY_USAGE             X509GetExtendedKeyUsage;
+  ONE_CRYPTO_X509_GET_EXTENSION_DATA                 X509GetExtensionData;
+  ONE_CRYPTO_X509_GET_VALIDITY                       X509GetValidity;
+  ONE_CRYPTO_X509_FORMAT_DATE_TIME                   X509FormatDateTime;
+  ONE_CRYPTO_X509_GET_KEY_USAGE                      X509GetKeyUsage;
+  ONE_CRYPTO_X509_VERIFY_CERT_CHAIN                  X509VerifyCertChain;
+  ONE_CRYPTO_X509_GET_CERT_FROM_CERT_CHAIN           X509GetCertFromCertChain;
+  ONE_CRYPTO_X509_GET_EXTENDED_BASIC_CONSTRAINTS     X509GetExtendedBasicConstraints;
+  ONE_CRYPTO_ASN1_GET_TAG                            Asn1GetTag;
+  ONE_CRYPTO_X509_COMPARE_DATE_TIME                  X509CompareDateTime;
   /// v1.0 Random ------------------------------------------------------------
-  ONE_CRYPTO_RANDOM_SEED                            RandomSeed;
-  ONE_CRYPTO_RANDOM_BYTES                           RandomBytes;
+  ONE_CRYPTO_RANDOM_SEED                             RandomSeed;
+  ONE_CRYPTO_RANDOM_BYTES                            RandomBytes;
   /// v1.0 Tls ---------------------------------------------------------------
-  ONE_CRYPTO_TLS_INITIALIZE                         TlsInitialize;
-  ONE_CRYPTO_TLS_CTX_FREE                           TlsCtxFree;
-  ONE_CRYPTO_TLS_CTX_NEW                            TlsCtxNew;
-  ONE_CRYPTO_TLS_FREE                               TlsFree;
-  ONE_CRYPTO_TLS_NEW                                TlsNew;
-  ONE_CRYPTO_TLS_IN_HANDSHAKE                       TlsInHandshake;
-  ONE_CRYPTO_TLS_DO_HANDSHAKE                       TlsDoHandshake;
-  ONE_CRYPTO_TLS_HANDLE_ALERT                       TlsHandleAlert;
-  ONE_CRYPTO_TLS_CLOSE_NOTIFY                       TlsCloseNotify;
-  ONE_CRYPTO_TLS_CTRL_TRAFFIC_OUT                   TlsCtrlTrafficOut;
-  ONE_CRYPTO_TLS_CTRL_TRAFFIC_IN                    TlsCtrlTrafficIn;
-  ONE_CRYPTO_TLS_READ                               TlsRead;
-  ONE_CRYPTO_TLS_WRITE                              TlsWrite;
-  ONE_CRYPTO_TLS_SHUTDOWN                           TlsShutdown;
-  ONE_CRYPTO_TLS_SET_VERSION                        TlsSetVersion;
-  ONE_CRYPTO_TLS_SET_CONNECTION_END                 TlsSetConnectionEnd;
-  ONE_CRYPTO_TLS_SET_CIPHER_LIST                    TlsSetCipherList;
-  ONE_CRYPTO_TLS_SET_COMPRESSION_METHOD             TlsSetCompressionMethod;
-  ONE_CRYPTO_TLS_SET_VERIFY                         TlsSetVerify;
-  ONE_CRYPTO_TLS_SET_VERIFY_HOST                    TlsSetVerifyHost;
-  ONE_CRYPTO_TLS_SET_SESSION_ID                     TlsSetSessionId;
-  ONE_CRYPTO_TLS_SET_CA_CERTIFICATE                 TlsSetCaCertificate;
-  ONE_CRYPTO_TLS_SET_HOST_PUBLIC_CERT               TlsSetHostPublicCert;
-  ONE_CRYPTO_TLS_SET_HOST_PRIVATE_KEY_EX            TlsSetHostPrivateKeyEx;
-  ONE_CRYPTO_TLS_SET_HOST_PRIVATE_KEY               TlsSetHostPrivateKey;
-  ONE_CRYPTO_TLS_SET_CERT_REVOCATION_LIST           TlsSetCertRevocationList;
-  ONE_CRYPTO_TLS_SET_SIGNATURE_ALGO_LIST            TlsSetSignatureAlgoList;
-  ONE_CRYPTO_TLS_SET_EC_CURVE                       TlsSetEcCurve;
-  ONE_CRYPTO_TLS_GET_VERSION                        TlsGetVersion;
-  ONE_CRYPTO_TLS_GET_CONNECTION_END                 TlsGetConnectionEnd;
-  ONE_CRYPTO_TLS_GET_CURRENT_CIPHER                 TlsGetCurrentCipher;
-  ONE_CRYPTO_TLS_GET_CURRENT_COMPRESSION_ID         TlsGetCurrentCompressionId;
-  ONE_CRYPTO_TLS_GET_VERIFY                         TlsGetVerify;
-  ONE_CRYPTO_TLS_GET_SESSION_ID                     TlsGetSessionId;
-  ONE_CRYPTO_TLS_GET_CLIENT_RANDOM                  TlsGetClientRandom;
-  ONE_CRYPTO_TLS_GET_SERVER_RANDOM                  TlsGetServerRandom;
-  ONE_CRYPTO_TLS_GET_KEY_MATERIAL                   TlsGetKeyMaterial;
-  ONE_CRYPTO_TLS_GET_CA_CERTIFICATE                 TlsGetCaCertificate;
-  ONE_CRYPTO_TLS_GET_HOST_PUBLIC_CERT               TlsGetHostPublicCert;
-  ONE_CRYPTO_TLS_GET_HOST_PRIVATE_KEY               TlsGetHostPrivateKey;
-  ONE_CRYPTO_TLS_GET_CERT_REVOCATION_LIST           TlsGetCertRevocationList;
-  ONE_CRYPTO_TLS_GET_EXPORT_KEY                     TlsGetExportKey;
+  ONE_CRYPTO_TLS_INITIALIZE                          TlsInitialize;
+  ONE_CRYPTO_TLS_CTX_FREE                            TlsCtxFree;
+  ONE_CRYPTO_TLS_CTX_NEW                             TlsCtxNew;
+  ONE_CRYPTO_TLS_FREE                                TlsFree;
+  ONE_CRYPTO_TLS_NEW                                 TlsNew;
+  ONE_CRYPTO_TLS_IN_HANDSHAKE                        TlsInHandshake;
+  ONE_CRYPTO_TLS_DO_HANDSHAKE                        TlsDoHandshake;
+  ONE_CRYPTO_TLS_HANDLE_ALERT                        TlsHandleAlert;
+  ONE_CRYPTO_TLS_CLOSE_NOTIFY                        TlsCloseNotify;
+  ONE_CRYPTO_TLS_CTRL_TRAFFIC_OUT                    TlsCtrlTrafficOut;
+  ONE_CRYPTO_TLS_CTRL_TRAFFIC_IN                     TlsCtrlTrafficIn;
+  ONE_CRYPTO_TLS_READ                                TlsRead;
+  ONE_CRYPTO_TLS_WRITE                               TlsWrite;
+  ONE_CRYPTO_TLS_SHUTDOWN                            TlsShutdown;
+  ONE_CRYPTO_TLS_SET_VERSION                         TlsSetVersion;
+  ONE_CRYPTO_TLS_SET_CONNECTION_END                  TlsSetConnectionEnd;
+  ONE_CRYPTO_TLS_SET_CIPHER_LIST                     TlsSetCipherList;
+  ONE_CRYPTO_TLS_SET_COMPRESSION_METHOD              TlsSetCompressionMethod;
+  ONE_CRYPTO_TLS_SET_VERIFY                          TlsSetVerify;
+  ONE_CRYPTO_TLS_SET_VERIFY_HOST                     TlsSetVerifyHost;
+  ONE_CRYPTO_TLS_SET_SESSION_ID                      TlsSetSessionId;
+  ONE_CRYPTO_TLS_SET_CA_CERTIFICATE                  TlsSetCaCertificate;
+  ONE_CRYPTO_TLS_SET_HOST_PUBLIC_CERT                TlsSetHostPublicCert;
+  ONE_CRYPTO_TLS_SET_HOST_PRIVATE_KEY_EX             TlsSetHostPrivateKeyEx;
+  ONE_CRYPTO_TLS_SET_HOST_PRIVATE_KEY                TlsSetHostPrivateKey;
+  ONE_CRYPTO_TLS_SET_CERT_REVOCATION_LIST            TlsSetCertRevocationList;
+  ONE_CRYPTO_TLS_SET_SIGNATURE_ALGO_LIST             TlsSetSignatureAlgoList;
+  ONE_CRYPTO_TLS_SET_EC_CURVE                        TlsSetEcCurve;
+  ONE_CRYPTO_TLS_GET_VERSION                         TlsGetVersion;
+  ONE_CRYPTO_TLS_GET_CONNECTION_END                  TlsGetConnectionEnd;
+  ONE_CRYPTO_TLS_GET_CURRENT_CIPHER                  TlsGetCurrentCipher;
+  ONE_CRYPTO_TLS_GET_CURRENT_COMPRESSION_ID          TlsGetCurrentCompressionId;
+  ONE_CRYPTO_TLS_GET_VERIFY                          TlsGetVerify;
+  ONE_CRYPTO_TLS_GET_SESSION_ID                      TlsGetSessionId;
+  ONE_CRYPTO_TLS_GET_CLIENT_RANDOM                   TlsGetClientRandom;
+  ONE_CRYPTO_TLS_GET_SERVER_RANDOM                   TlsGetServerRandom;
+  ONE_CRYPTO_TLS_GET_KEY_MATERIAL                    TlsGetKeyMaterial;
+  ONE_CRYPTO_TLS_GET_CA_CERTIFICATE                  TlsGetCaCertificate;
+  ONE_CRYPTO_TLS_GET_HOST_PUBLIC_CERT                TlsGetHostPublicCert;
+  ONE_CRYPTO_TLS_GET_HOST_PRIVATE_KEY                TlsGetHostPrivateKey;
+  ONE_CRYPTO_TLS_GET_CERT_REVOCATION_LIST            TlsGetCertRevocationList;
+  ONE_CRYPTO_TLS_GET_EXPORT_KEY                      TlsGetExportKey;
   /// v1.0 Timestamp ---------------------------------------------------------
-  ONE_CRYPTO_IMAGE_TIMESTAMP_VERIFY                 ImageTimestampVerify;
+  ONE_CRYPTO_IMAGE_TIMESTAMP_VERIFY                  ImageTimestampVerify;
   /// v1.0 Info --------------------------------------------------------------
-  ONE_CRYPTO_GET_CRYPTO_PROVIDER_VERSION_STRING     GetCryptoProviderVersionString;
+  ONE_CRYPTO_GET_CRYPTO_PROVIDER_VERSION_STRING      GetCryptoProviderVersionString;
+  /// v1.1 Info --------------------------------------------------------------
+  ONE_CRYPTO_GET_CRYPTO_OP_CAPABILITY                GetCryptoOpCapability;
+  /// v1.1 PKCS --------------------------------------------------------------
+  ONE_CRYPTO_GET_TRUST_ANCHOR_X509_FROM_AUTH_DATA    GetTrustAnchorX509FromAuthData;
+  ONE_CRYPTO_FREE_TRUST_ANCHOR_X509_CACHE            FreeTrustAnchorX509Cache;
+  ONE_CRYPTO_AUTHENTICODE_VERIFY_EX                  AuthenticodeVerifyEx;
+  ONE_CRYPTO_GET_AUTHENTICODE_HASH_ALGORITHM         GetAuthenticodeHashAlgorithm;
+  /// v1.1 Hash --------------------------------------------------------------
+  ONE_CRYPTO_HASH_ALL_BY_GUID                        HashAllByGuid;
+  /// v1.1 CMS ---------------------------------------------------------------
+  ONE_CRYPTO_CMS_VERIFY                              CmsVerify;
+  ONE_CRYPTO_CMS_GET_SIGNER_INFO_NUM                 CmsGetSignerInfoNum;
+  /// v1.1 X509 --------------------------------------------------------------
+  ONE_CRYPTO_X509_IS_PUBLIC_KEY_SUPPORTED            X509IsPublicKeySupported;
 } ONE_CRYPTO_PROTOCOL;
 
 /** @} */

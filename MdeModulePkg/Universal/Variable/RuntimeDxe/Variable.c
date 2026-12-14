@@ -1374,10 +1374,10 @@ CheckRemainingSpaceForConsistencyInternal (
     return TRUE;
   } else if (AtRuntime ()) {
     // MU_CHANGE [BEGIN] - 279849 // MU_CHANGE - Allow Reclaim once at Runtime
-    if (mReclaimedAtRuntime) {
+    if (!PcdGetBool (PcdRuntimeNvReclaimOnce) || mReclaimedAtRuntime) {
       //
-      // At runtime, only allow one reclaim.
-      // The original variable space of Variables can't be reused.
+      // The original variable space cannot be reused when runtime reclaim
+      // is disabled or has already been attempted.
       //
       return FALSE;
     }
@@ -2224,8 +2224,8 @@ UpdateVariable (
       // MU_CHANGE Ends
       if (AtRuntime ()) {
         // MU_CHANGE [BEGIN] 279849
-        // MU_CHANGE -- Allow reclaim once at Runtime.
-        if (!mReclaimedAtRuntime) {
+        // MU_CHANGE -- Allow reclaim once at Runtime when enabled.
+        if (PcdGetBool (PcdRuntimeNvReclaimOnce) && !mReclaimedAtRuntime) {
           mReclaimedAtRuntime = TRUE;
         } else {
           // MU_CHANGE [END] - 279849
@@ -2694,6 +2694,59 @@ VariableServiceGetNextVariableName (
   return Status;
 }
 
+// MU_CHANGE [BEGIN] - Identify Secure Boot policy variables.
+
+/**
+  Check if the variable is a Secure Boot policy variable.
+
+  @param[in] VariableName       Name of the variable.
+  @param[in] VendorGuid         GUID of the variable.
+
+  @retval TRUE                  The variable is a Secure Boot policy variable.
+  @retval FALSE                 The variable is not a Secure Boot policy variable.
+
+**/
+STATIC
+BOOLEAN
+IsSecureBootPolicyVariables (
+  IN CHAR16    *VariableName,
+  IN EFI_GUID  *VendorGuid
+  )
+{
+  if ((VariableName == NULL) || (VendorGuid == NULL)) {
+    return FALSE;
+  }
+
+  //
+  // Check for PK and KEK
+  // These are under EFI_GLOBAL_VARIABLE_GUID
+  //
+  if (CompareGuid (VendorGuid, &gEfiGlobalVariableGuid)) {
+    if ((StrCmp (VariableName, EFI_PLATFORM_KEY_NAME) == 0) ||
+        (StrCmp (VariableName, EFI_KEY_EXCHANGE_KEY_NAME) == 0))
+    {
+      return TRUE;
+    }
+  }
+
+  //
+  // Check for db, dbx, dbt
+  // These are under EFI_IMAGE_SECURITY_DATABASE_GUID
+  //
+  if (CompareGuid (VendorGuid, &gEfiImageSecurityDatabaseGuid)) {
+    if ((StrCmp (VariableName, EFI_IMAGE_SECURITY_DATABASE) == 0) ||
+        (StrCmp (VariableName, EFI_IMAGE_SECURITY_DATABASE1) == 0) ||
+        (StrCmp (VariableName, EFI_IMAGE_SECURITY_DATABASE2) == 0))
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+// MU_CHANGE [END] - Identify Secure Boot policy variables.
+
 /**
 
   This code sets variable in storage blocks (Volatile or Non-Volatile).
@@ -2704,6 +2757,12 @@ VariableServiceGetNextVariableName (
   This function will parse the authentication carefully to avoid security issues, like
   buffer overflow, integer overflow.
   This function will check attribute carefully to avoid authentication bypass.
+
+  MU_CHANGE [BEGIN] - Document private authenticated-variable deprecation.
+  Private time-based authenticated variables are admitted only for deletion
+  of an existing variable. Creation, payload updates, and appends are rejected.
+  Authentication and variable-policy checks still govern deletion and recovery.
+  MU_CHANGE [END] - Document private authenticated-variable deprecation.
 
   @param VariableName                     Name of Variable to be found.
   @param VendorGuid                       Variable vendor GUID.
@@ -2721,6 +2780,10 @@ VariableServiceGetNextVariableName (
   @retval EFI_INVALID_PARAMETER           The DataSize is not too small and Data is NULL.
   @retval EFI_DEVICE_ERROR                The variable could not be retrieved due to a hardware error.
   @retval EFI_SECURITY_VIOLATION          The variable could not be retrieved due to an authentication failure.
+  MU_CHANGE [BEGIN] - Document private authenticated-variable rejection.
+  @retval EFI_UNSUPPORTED                 A private time-based authenticated variable creation, payload update,
+                                          or append was requested.
+  MU_CHANGE [END] - Document private authenticated-variable rejection.
   @retval EFI_UNSUPPORTED                 After ExitBootServices() has been called, this return code may be returned
                                           if no variable storage is supported. The platform should describe this
                                           runtime service as unsupported at runtime via an EFI_RT_PROPERTIES_TABLE
@@ -2810,7 +2873,8 @@ VariableServiceSetVariable (
   // and VariablePolicy is disabled, allow deletion without complete payload.
   //
   if ((Attributes & EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS) == EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS) {
-    if ((Data == NULL) && (DataSize == 0) && !IsVariablePolicyEnabled ()) {
+    // MM transport supplies a non-NULL pointer even for a zero-length payload.
+    if ((DataSize == 0) && !IsVariablePolicyEnabled ()) {
       // NOTE: Data really should be CONST. Don't know why it isn't.
       Data     = (VOID *)&mTimeBasedDeletePayload;
       DataSize = OFFSET_OF (EFI_VARIABLE_AUTHENTICATION_2, AuthInfo) + OFFSET_OF (WIN_CERTIFICATE_UEFI_GUID, CertData);
@@ -3015,6 +3079,21 @@ VariableServiceSetVariable (
       goto Done;
     }
   }
+
+  // MU_CHANGE [BEGIN] - Allow only legacy private authenticated-variable deletion.
+  //
+  // Deprecated private authentication is retained only to delete an existing
+  // variable. Authentication and privileged recovery remain in AuthVariableLib.
+  //
+  if (!IsSecureBootPolicyVariables (VariableName, VendorGuid) &&
+      ((Attributes & EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS) != 0) &&
+      (EFI_ERROR (Status) || (PayloadSize != 0) || ((Attributes & EFI_VARIABLE_APPEND_WRITE) != 0)))
+  {
+    Status = EFI_UNSUPPORTED;
+    goto Done;
+  }
+
+  // MU_CHANGE [END] - Allow only legacy private authenticated-variable deletion.
 
   if (!FeaturePcdGet (PcdUefiVariableDefaultLangDeprecate)) {
     //

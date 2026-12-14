@@ -2676,6 +2676,65 @@ Pkcs7Verify (
 // MU_CHANGE - Start - Add Pkcs7Encrypt and Pkcs7Decrypt- #12519
 
 /**
+  Verify a PKCS#7/CMS SignedData structure and optionally return the verified
+  signer certificate chain in EFI_CERT_STACK form.
+
+  SignerChain and SignerChainSize must both be NULL or both be non-NULL.
+  When requested, the returned chain contains only certificates used by the
+  verifier, ordered leaf to trust anchor. It is not the unverified certificate
+  collection returned by Pkcs7GetSigners(). The caller frees it with FreePool().
+  Chain capture is best-effort: successful verification may return NULL and
+  zero when a verified chain cannot be captured or serialized.
+  On failure, every supplied output is reset to NULL or zero.
+
+  @param[in]  P7Data           PKCS#7/CMS SignedData message.
+  @param[in]  P7Length         Size of P7Data in bytes.
+  @param[in]  TrustedCert      DER-encoded trust anchor.
+  @param[in]  CertLength       Size of TrustedCert in bytes.
+  @param[in]  InData           Content to verify.
+  @param[in]  DataLength       Size of InData in bytes.
+  @param[out] SignerChain      Optional caller-owned verified EFI_CERT_STACK.
+  @param[out] SignerChainSize  Optional size of SignerChain in bytes.
+
+  @retval TRUE   The specified PKCS#7/CMS signed data is valid.
+  @retval FALSE  The signed data or parameters are invalid, verification failed,
+                 or the interface or requested chain output is unsupported.
+**/
+BOOLEAN
+EFIAPI
+CmsVerify (
+  IN  CONST UINT8  *P7Data,
+  IN  UINTN        P7Length,
+  IN  CONST UINT8  *TrustedCert,
+  IN  UINTN        CertLength,
+  IN  CONST UINT8  *InData,
+  IN  UINTN        DataLength,
+  OUT UINT8        **SignerChain      OPTIONAL,
+  OUT UINTN        *SignerChainSize   OPTIONAL
+  );
+
+/**
+  Get the number of SignerInfo structures in a PKCS#7/CMS SignedData structure.
+
+  If P7Data is NULL, then return 0.
+  If P7Length is 0, then return 0.
+  If this interface is not supported, then return 0.
+
+  @param[in]  P7Data    Pointer to the PKCS#7/CMS message.
+  @param[in]  P7Length  Length of the PKCS#7/CMS message in bytes.
+
+  @retval  >0  Number of SignerInfo structures.
+  @retval  0   Error or no SignerInfo found.
+
+**/
+UINTN
+EFIAPI
+CmsGetSignerInfoNum (
+  IN  CONST UINT8  *P7Data,
+  IN  UINTN        P7Length
+  );
+
+/**
   Creates a DER-encoded PKCS#7 ContentInfo containing an envelopedData structure
   that wraps content encrypted for secure transmission to one or more recipients.
 
@@ -2826,6 +2885,211 @@ AuthenticodeVerify (
   );
 
 /**
+  Locate, in a PKCS#7 SignedData blob, the X.509 certificate whose
+  TBSCertificate digest matches a caller-supplied hash, and return that
+  certificate as a newly allocated DER-encoded buffer.
+
+  TbsHashAlgorithm identifies SHA-1, SHA-256, SHA-384, or SHA-512 by its
+  generic EFI hash algorithm GUID. TbsCertHashSize must match its digest size.
+
+  An optional cache may be passed via CacheHandle. CacheHandle is a
+  pointer to a caller-owned VOID *:
+    - If CacheHandle is NULL, no caching is performed.
+    - If *CacheHandle is NULL, this function allocates a new cache and
+      writes its handle to *CacheHandle. The caller releases it with
+      FreeTrustAnchorX509Cache().
+    - Otherwise, *CacheHandle is reused. The cache may be reused across
+      different AuthData inputs; entries are de-duplicated by the cert
+      DER bytes.
+
+  Caution: AuthData is untrusted. The PKCS#7 ASN.1 DER is parsed with
+  bounds-checked length decoding to avoid out-of-bounds reads.
+
+  @param[in,out] CacheHandle        Optional cache handle pointer.
+  @param[in]     TbsHashAlgorithm   Generic EFI hash algorithm GUID for TbsCertHash.
+  @param[in]     TbsCertHash        Pointer to the target TBSCertificate
+                                    digest bytes to match.
+  @param[in]     TbsCertHashSize    Length of TbsCertHash in bytes.
+  @param[in]     AuthData           Pointer to the PKCS#7 SignedData
+                                    blob (DER-encoded).
+  @param[in]     AuthDataSize       Size of AuthData in bytes.
+  @param[out]    TrustAnchorX509    On success, *TrustAnchorX509 points
+                                    to a newly allocated buffer
+                                    containing the matching X.509
+                                    certificate in DER form. The caller
+                                    must release it with FreePool().
+  @param[out]    TrustAnchorX509Size  On success, receives the length
+                                      of the certificate in bytes.
+
+  @retval EFI_SUCCESS            A matching certificate was found and
+                                 returned.
+  @retval EFI_NOT_FOUND          No certificate in AuthData has a
+                                 TBSCertificate digest equal to the
+                                 supplied TbsCertHash.
+  @retval EFI_INVALID_PARAMETER  A required pointer is NULL, a size
+                                 parameter is 0, the digest size does not match
+                                 the algorithm, or AuthData is not a
+                                 valid PKCS#7 SignedData blob.
+  @retval EFI_OUT_OF_RESOURCES   Memory allocation failed.
+  @retval EFI_UNSUPPORTED        The hash algorithm or interface is unsupported.
+**/
+EFI_STATUS
+EFIAPI
+GetTrustAnchorX509FromAuthData (
+  IN OUT VOID         **CacheHandle  OPTIONAL,
+  IN  CONST EFI_GUID  *TbsHashAlgorithm,
+  IN  CONST UINT8     *TbsCertHash,
+  IN  UINTN           TbsCertHashSize,
+  IN  CONST UINT8     *AuthData,
+  IN  UINTN           AuthDataSize,
+  OUT UINT8           **TrustAnchorX509,
+  OUT UINTN           *TrustAnchorX509Size
+  );
+
+/**
+  Release a trust-anchor cache previously allocated by
+  GetTrustAnchorX509FromAuthData().
+
+  @param[in]  CacheHandle  Cache handle returned by a previous call to
+                           GetTrustAnchorX509FromAuthData(). May be
+                           NULL, in which case the function is a no-op.
+**/
+VOID
+EFIAPI
+FreeTrustAnchorX509Cache (
+  IN  VOID  *CacheHandle  OPTIONAL
+  );
+
+/**
+  Verifies a PE/COFF Authenticode Signature and, on success, additionally
+  returns the cryptographically-verified signer certificate chain (as the
+  underlying verifier built and used it) in EFI_CERT_STACK form, ordered
+  signer(0)..trust anchor(N-1). This lets a caller obtain the chain for
+  per-certificate revocation (dbx) checks without a separate, redundant
+  certificate-chain pass over the same signature.
+
+  If AuthData, TrustedCert or ImageHash is NULL, returns
+  EFI_INVALID_PARAMETER.
+
+  @param[in]   AuthData       Authenticode signature from the signed image.
+  @param[in]   AuthDataSize   Size of AuthData in bytes.
+  @param[in]   TrustedCert    DER trust anchor used for chain verification.
+  @param[in]   CertSize       Size of TrustedCert in bytes.
+  @param[in]   ImageHash      Precomputed Authenticode image hash.
+  @param[in]   HashSize       Size of ImageHash in bytes.
+  @param[out]  CertChain      Optional. On EFI_SUCCESS, receives a newly
+                              allocated EFI_CERT_STACK ordered
+                              signer..anchor; caller frees with FreePool().
+                              NULL to skip chain extraction.
+  @param[out]  CertChainSize  Optional. Receives the CertChain length.
+
+  Both output pointers must be supplied to receive the chain. Supplying
+  only one still verifies the signature without returning a chain.
+
+  @retval EFI_SUCCESS            The signature is valid (chain returned if
+                                 requested).
+  @retval EFI_SECURITY_VIOLATION The signature is invalid.
+  @retval EFI_INVALID_PARAMETER  A required pointer is NULL.
+  @retval EFI_UNSUPPORTED        This interface is not supported.
+**/
+EFI_STATUS
+EFIAPI
+AuthenticodeVerifyEx (
+  IN  CONST UINT8  *AuthData,
+  IN  UINTN        AuthDataSize,
+  IN  CONST UINT8  *TrustedCert,
+  IN  UINTN        CertSize,
+  IN  CONST UINT8  *ImageHash,
+  IN  UINTN        HashSize,
+  OUT UINT8        **CertChain      OPTIONAL,
+  OUT UINTN        *CertChainSize   OPTIONAL
+  );
+
+/**
+  Determine the image-hash algorithm used by an Authenticode signature.
+
+  Parses the PKCS#7 SignedData blob's SpcIndirectDataContent
+  (OID 1.3.6.1.4.1.311.2.1.4) and reads the digestAlgorithm of its
+  embedded messageDigest DigestInfo, mapping it to the corresponding
+  hash-algorithm GUID:
+
+    SpcIndirectDataContent ::= SEQUENCE {
+        data           SpcAttributeTypeAndOptionalValue,
+        messageDigest  DigestInfo }
+    DigestInfo ::= SEQUENCE {
+        digestAlgorithm  AlgorithmIdentifier,
+        digest           OCTET STRING }
+
+  The recovered GUID identifies the digest required to validate the
+  Authenticode signature.
+
+  Caution: AuthData is untrusted. The ASN.1 DER is parsed with
+  bounds-checked length decoding to avoid out-of-bounds reads.
+
+  @param[in]   AuthData      Pointer to the PKCS#7 SignedData blob
+                             (DER-encoded Authenticode signature).
+  @param[in]   AuthDataSize  Size of AuthData in bytes.
+  @param[out]  HashType      On success, receives the hash-algorithm
+                             GUID identifying the digest algorithm
+                             (e.g. gEfiHashAlgorithmSha256Guid).
+
+  @retval EFI_SUCCESS            The hash algorithm was identified.
+  @retval EFI_INVALID_PARAMETER  A required pointer is NULL,
+                                 AuthDataSize is 0, or AuthData is not a
+                                 well-formed Authenticode SignedData
+                                 blob.
+  @retval EFI_UNSUPPORTED        The digest algorithm is not a
+                                 recognized image hash algorithm, or
+                                 this interface is not supported by the
+                                 current library instance.
+**/
+EFI_STATUS
+EFIAPI
+GetAuthenticodeHashAlgorithm (
+  IN  CONST UINT8  *AuthData,
+  IN  UINTN        AuthDataSize,
+  OUT EFI_GUID     *HashType
+  );
+
+/**
+  Compute the digest of a buffer using the algorithm selected by
+  HashType.
+
+  The caller selects the digest algorithm with a generic hash-algorithm
+  GUID (as defined in Protocol/Hash.h, e.g. gEfiHashAlgorithmSha256Guid).
+  The entire buffer is hashed in a single operation and the digest is
+  written to Digest, which must be large enough to hold the largest
+  supported digest (at least SHA512_DIGEST_SIZE bytes).
+
+  @param[in]   HashType    Hash-algorithm GUID identifying the digest
+                           algorithm to use.
+  @param[in]   Buffer      Pointer to the data to be hashed.
+  @param[in]   BufferSize  Size of Buffer in bytes.
+  @param[out]  Digest      Caller-provided buffer that receives the
+                           computed digest. Must be at least
+                           SHA512_DIGEST_SIZE bytes.
+  @param[out]  DigestSize  On success, receives the digest length in
+                           bytes.
+
+  @retval EFI_SUCCESS            Digest was computed successfully.
+  @retval EFI_INVALID_PARAMETER  A required pointer is NULL.
+  @retval EFI_UNSUPPORTED        HashType is not a recognized hash
+                                 algorithm, or this interface is not
+                                 supported by the underlying library
+                                 instance.
+  @retval EFI_DEVICE_ERROR       The hash primitive failed.
+**/
+EFI_STATUS
+EFIAPI
+HashAllByGuid (
+  IN  CONST EFI_GUID  *HashType,
+  IN  CONST VOID      *Buffer,
+  IN  UINTN           BufferSize,
+  OUT UINT8           *Digest,
+  OUT UINTN           *DigestSize
+  );
+
+/**
   Verifies the validity of a RFC3161 Timestamp CounterSignature embedded in PE/COFF Authenticode
   signature.
 
@@ -2964,6 +3228,28 @@ X509GetSignatureAlgorithm (
   IN       UINTN CertSize,
   OUT   UINT8 *Oid, OPTIONAL
   IN OUT   UINTN       *OidSize
+  );
+
+/**
+  Determine whether the certificate subject public key is supported for a
+  signature operation by the active crypto provider.
+
+  This is a key capability query, not certificate-chain or signature validation.
+  NULL or malformed certificates and unsupported interfaces return FALSE.
+
+  @param[in]  Cert      Pointer to the DER-encoded X.509 certificate.
+  @param[in]  CertSize  Size of Cert in bytes.
+
+  @retval TRUE   The certificate is valid and its subject public key supports
+                  a signature operation.
+  @retval FALSE  The certificate is invalid or its subject public key is not
+                  supported for a signature operation.
+**/
+BOOLEAN
+EFIAPI
+X509IsPublicKeySupported (
+  IN CONST UINT8  *Cert,
+  IN UINTN        CertSize
   );
 
 /**
@@ -5710,3 +5996,88 @@ GetCryptoProviderVersionString (
   OUT    CHAR8  *Buffer,
   IN OUT UINTN  *BufferSize
   );
+
+// MU_CHANGE [BEGIN] - Crypto-operation capability reporting.
+
+/**
+  Describes one algorithm supported by a cryptographic operation.
+
+  GetCryptoOpCapability() returns an array of CapabilityCount descriptors.
+  Each element has the same size, sizeof (BASE_CRYPT_OP_CAPABILITY), and
+  contains a pointer and a size, not the string bytes themselves. Walk the
+  array with Capabilities[Index] for Index < CapabilityCount.
+
+  The descriptors and their variable-length OID strings share one
+  caller-owned pool allocation. Its memory type depends on the allocator,
+  normally EfiBootServicesData in DXE.
+
+  Example with two elements (illustrative layout; A and B label strings):
+
+    Capabilities ----> +--------------------------------+
+                       | [0].AlgorithmOid     -> A      |
+                       | [0].AlgorithmOidSize = 6       |
+                       +--------------------------------+
+                       | [1].AlgorithmOid     -> B      |
+                       | [1].AlgorithmOidSize = 8       |
+                       +--------------------------------+
+                       | A: "1.2.3\0"                   |
+                       | B: "1.2.840\0"                 |
+                       +--------------------------------+
+
+  AlgorithmOid is a nonempty, NUL-terminated ASCII string in dotted-decimal
+  notation, not a DER-encoded ASN.1 object identifier. AlgorithmOidSize is its
+  size in bytes, including the trailing NUL.
+
+  String positions within the allocation are implementation-defined; access
+  them through AlgorithmOid, not by calculating offsets from the array.
+  Release the entire allocation once with FreePool (Capabilities). Do not
+  modify or separately free the strings.
+**/
+typedef struct {
+  CONST CHAR8    *AlgorithmOid;
+  UINTN          AlgorithmOidSize;
+} BASE_CRYPT_OP_CAPABILITY;
+
+/**
+  Returns the algorithms supported for a crypto operation.
+
+  OpIdGuid identifies an operation declared in Guid/CryptoOpId.h. A provider
+  may implement only a subset of those operations.
+
+  On success, Capabilities points to a newly allocated, unordered array of
+  CapabilityCount elements with no duplicate algorithm OIDs. The caller must
+  release the allocation with FreePool(). The AlgorithmOid strings share that
+  allocation and must not be modified or freed separately.
+
+  An operation with no supported algorithms returns EFI_SUCCESS with
+  Capabilities set to NULL and CapabilityCount set to zero.
+  On error, non-NULL output arguments are reset to NULL and zero respectively,
+  including when another argument is NULL. No allocation is returned on error.
+
+  This reports provider capabilities, not certificate trust, feature policy,
+  or exact combinations of signature and digest algorithms. It does not
+  guarantee that an arbitrary certificate or signed message will be accepted.
+
+  @param[in]  OpIdGuid         GUID identifying the crypto operation. Must not
+                              be NULL.
+  @param[out] Capabilities     Receives the allocated array, or NULL for an empty
+                              set. Must not be NULL.
+  @param[out] CapabilityCount  Receives the number of array elements. Must not
+                              be NULL.
+
+  @retval EFI_SUCCESS            The query succeeded, possibly with an empty set.
+  @retval EFI_NOT_FOUND          The provider does not implement OpIdGuid.
+  @retval EFI_UNSUPPORTED        This library instance or provider does not
+                                 expose capability reporting.
+  @retval EFI_OUT_OF_RESOURCES   The capability array could not be allocated.
+  @retval EFI_INVALID_PARAMETER  An argument is NULL.
+**/
+EFI_STATUS
+EFIAPI
+GetCryptoOpCapability (
+  IN  CONST EFI_GUID            *OpIdGuid,
+  OUT BASE_CRYPT_OP_CAPABILITY  **Capabilities,
+  OUT UINTN                     *CapabilityCount
+  );
+
+// MU_CHANGE [END]

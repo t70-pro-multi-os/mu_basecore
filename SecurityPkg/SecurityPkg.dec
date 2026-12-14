@@ -26,6 +26,12 @@
   DeviceSecurity/SpdmLib/libspdm/include
 
 [LibraryClasses]
+  # MU_CHANGE [BEGIN]
+  ##  @libraryclass  Utilities for working with a PE/COFF image's Windows Authenticode signature.
+  #
+  AuthenticodeLib|Include/Library/AuthenticodeLib.h
+  # MU_CHANGE [END]
+
   ##  @libraryclass  Provides hash interfaces from different implementations.
   #
   HashLib|Include/Library/HashLib.h
@@ -33,6 +39,14 @@
   ##  @libraryclass  Provides a platform specific interface to detect physically present user.
   #
   PlatformSecureLib|Include/Library/PlatformSecureLib.h
+
+  # MU_CHANGE [BEGIN] - ECIT libraries.
+  ## @libraryclass Reports ECIT features to the ECIT collector.
+  CryptoIndicatorRegistrationLib|Include/Library/CryptoIndicatorRegistrationLib.h
+
+  ## @libraryclass Encodes structured capabilities as ECIT EntryData.
+  EcitEncodingLib|Include/Library/EcitEncodingLib.h
+  # MU_CHANGE [END]
 
   ##  @libraryclass  Provides interfaces to handle TPM 1.2 request.
   #
@@ -147,6 +161,10 @@
   #
   PeilessSecMeasureLib|Include/Library/PeilessSecMeasureLib.h
 
+  ##  @libraryclass  Builds and iterates the Image Secure Boot Verification Result Table (SBRT).
+  #
+  ImageSecureBootVerificationResultTableLib|Include/Library/ImageSecureBootVerificationResultTableLib.h
+
 [Guids]
   ## Security package token space guid.
   # Include/Guid/SecurityPkgTokenSpace.h
@@ -175,6 +193,10 @@
   ## GUID used to "certdb"/"certdbv" variable to store the signer's certificates for common variables with EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS attribute.
   #  Include/Guid/AuthenticatedVariableFormat.h
   gEfiCertDbGuid                     = { 0xd9bee56e, 0x75dc, 0x49d9, { 0xb4, 0xd7, 0xb5, 0x34, 0x21, 0xf, 0x63, 0x7a } }
+
+  ## GUID that identifies the Image Secure Boot Verification Result Table (SBRT) configuration table.
+  #  Include/Guid/ImageSecureBootVerificationResultTable.h
+  gEfiImageSecureBootVerificationResultTableGuid = { 0x5ee66bd4, 0x895d, 0x421d, { 0x80, 0x05, 0x3a, 0x0c, 0x6b, 0x55, 0x18, 0xa1 } }
 
   ## Hob GUID used to pass a TCG_PCR_EVENT from a TPM PEIM to a TPM DXE Driver.
   #  Include/Guid/TcgEventHob.h
@@ -298,7 +320,20 @@
   #  Include/Guid/Tpm2ServiceFfa.h
   gTpm2ServiceFfaGuid = { 0x17b862a4, 0x1806, 0x4faf, { 0x86, 0xb3, 0x08, 0x9a, 0x58, 0x35, 0x38, 0x61 } }
 
+  # MU_CHANGE [BEGIN] - ECIT phase transport.
+  ## Include/Guid/CryptoIndicatorMmBridge.h
+  gEcitMmBridgeHandlerGuid = { 0x7b1e2c9a, 0x4f83, 0x4a16, { 0x9d, 0x5c, 0x3e, 0x77, 0x21, 0x0b, 0x64, 0xa8 } }
+
+  ## Include/Guid/EcitCapabilityHob.h
+  gEdkiiEcitCapabilityHobGuid = { 0x68bba5c8, 0xc647, 0x4aec, { 0xb7, 0x7d, 0xeb, 0x11, 0x37, 0x1d, 0x05, 0x72 } }
+  # MU_CHANGE [END]
+
 [Protocols]
+  # MU_CHANGE [BEGIN] - ECIT registration protocol.
+  ## Include/Protocol/CryptoIndicatorRegistration.h
+  gEfiCryptoIndicatorRegistrationProtocolGuid = { 0x2b9a1f74, 0x3c6e, 0x4d18, { 0x9a, 0x2f, 0xd7, 0x0e, 0x4c, 0x11, 0x83, 0x55 } }
+  # MU_CHANGE [END]
+
   ## Protocol used to test dynamic TCG log scaling functionality. This is a private protocol with visibility to
   ## only the TestApp and DXE driver.
   # Tcg/TcgLogTest/TcgLogTest.h

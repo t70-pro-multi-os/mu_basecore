@@ -957,6 +957,37 @@ UsbHubRelease (
   return EFI_SUCCESS;
 }
 
+// MU_CHANGE [BEGIN]
+
+/**
+  This event callback is repeatedly signalled at CALLBACK until the minimum
+  number of enumeration polling attempts has been reached.
+
+  @param  Event                 The event that is triggered.
+  @param  Context               The context to the event.
+
+**/
+VOID
+EFIAPI
+UsbRootHubEnumerationDelay (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  USB_INTERFACE  *HubIf;
+
+  HubIf = (USB_INTERFACE *)Context;
+  if (HubIf->PollCount < USB_ENUM_POLL_MINIMUM_ATTEMPTS) {
+    gBS->SignalEvent (Event);
+  } else {
+    HubIf->PollDelayEvent = NULL;
+    gBS->CloseEvent (Event);
+    DEBUG ((DEBUG_VERBOSE, "[%a] USB root hub enumeration delay end\n", __func__));
+  }
+}
+
+// MU_CHANGE [END]
+
 /**
   Initialize the interface for root hub.
 
@@ -1023,12 +1054,29 @@ UsbRootHubInit (
     return Status;
   }
 
-  //
-  // Queue the first enumeration without lowering the caller's TPL or
-  // waiting for subsequent timer notifications during a hot connection.
-  //
+#ifdef T70PRO_RAM_DIAGNOSTICS
+  // T70's controller handoff can enumerate immediately without holding TPL.
   gBS->SignalEvent (HubIf->HubNotify);
   return EFI_SUCCESS;
+#else
+  DEBUG ((DEBUG_VERBOSE, "[%a] USB root hub enumeration delay start\n", __func__));
+  Status = gBS->CreateEvent (
+                  EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  UsbRootHubEnumerationDelay,
+                  HubIf,
+                  &HubIf->PollDelayEvent
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "[%a] Failed to create USB root hub enumeration delay event\n", __func__));
+    gBS->CloseEvent (HubIf->HubNotify);
+    HubIf->HubNotify = NULL;
+    return Status;
+  }
+
+  gBS->SignalEvent (HubIf->PollDelayEvent);
+  return EFI_SUCCESS;
+#endif
 }
 
 /**
@@ -1295,6 +1343,11 @@ UsbRootHubRelease (
 #ifdef T70PRO_RAM_DIAGNOSTICS
   UsbCancelPortWork (HubIf);
 #endif
+
+  if (HubIf->PollDelayEvent != NULL) {
+    gBS->CloseEvent (HubIf->PollDelayEvent);
+    HubIf->PollDelayEvent = NULL;
+  }
 
   return EFI_SUCCESS;
 }

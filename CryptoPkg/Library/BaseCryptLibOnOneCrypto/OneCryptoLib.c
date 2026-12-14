@@ -50,12 +50,14 @@ ValidateCryptoVersion (
   // Check if binary version is less than required minimum version
   // Binary version must be >= (MinMajor.MinMinor)
   //
-  if ((CryptoServices->Major < MinMajor) ||
+  // The appended 1.1 slots are only defined within the 1.x ABI.
+  if (((MinMajor == 1) && (MinMinor == 1) && (CryptoServices->Major != MinMajor)) ||
+      (CryptoServices->Major < MinMajor) ||
       ((CryptoServices->Major == MinMajor) && (CryptoServices->Minor < MinMinor)))
   {
     DEBUG ((
       DEBUG_ERROR,
-      "[%a] Crypto binary version too old: requires >= %d.%d, got %d.%d\n",
+      "[%a] Incompatible crypto binary version: requires >= %d.%d, got %d.%d\n",
       gEfiCallerBaseName,
       (UINT32)MinMajor,
       (UINT32)MinMinor,
@@ -185,6 +187,50 @@ CryptoServiceNotAvailable (
     (CryptoServices->Function) Args;                                                   \
     return;                                                                            \
   } while (FALSE);
+
+/**
+  Queries the optional capability service in a compatible OneCrypto protocol.
+
+  Checks the protocol version before accessing the appended 1.1 field, so
+  older or incompatible layouts are never read at that offset. Later 1.x
+  minor versions retain the same layout. An unavailable service follows the
+  standard OneCrypto dispatch assertion and returns EFI_UNSUPPORTED if
+  execution continues.
+
+  Provider results use the GetCryptoOpCapability() contract: the caller frees
+  a successful array once with FreePool(), and OID strings share that allocation.
+
+  @param[in]  OpIdGuid         GUID identifying the crypto operation.
+  @param[out] Capabilities     Receives the caller-owned capability array.
+  @param[out] CapabilityCount  Receives the number of array elements.
+
+  @retval EFI_UNSUPPORTED        The protocol is absent, is not compatible with
+                                 version 1.1, or has no capability service.
+  @retval EFI_INVALID_PARAMETER  Any argument is NULL.
+  @return                       Otherwise, the status returned by the provider.
+**/
+EFI_STATUS
+EFIAPI
+GetCryptoOpCapability (
+  IN  CONST EFI_GUID            *OpIdGuid,
+  OUT BASE_CRYPT_OP_CAPABILITY  **Capabilities,
+  OUT UINTN                     *CapabilityCount
+  )
+{
+  if (Capabilities != NULL) {
+    *Capabilities = NULL;
+  }
+
+  if (CapabilityCount != NULL) {
+    *CapabilityCount = 0;
+  }
+
+  if ((OpIdGuid == NULL) || (Capabilities == NULL) || (CapabilityCount == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  CALL_CRYPTO_SERVICE (GetCryptoOpCapability, (OpIdGuid, Capabilities, CapabilityCount), EFI_UNSUPPORTED, 1, 1);
+}
 
 /**
   Creates a new HMAC context.
@@ -2500,6 +2546,134 @@ AuthenticodeVerify (
 }
 
 /**
+  Locate, in a PKCS#7 SignedData blob, the X.509 certificate whose
+  TBSCertificate digest matches a caller-supplied hash.
+
+  @param[in,out] CacheHandle        Optional cache handle pointer.
+  @param[in]     TbsHashAlgorithm   Generic EFI hash algorithm GUID for TbsCertHash.
+  @param[in]     TbsCertHash        Pointer to the target TBSCertificate
+                                    digest bytes.
+  @param[in]     TbsCertHashSize    Length of TbsCertHash in bytes.
+  @param[in]     AuthData           Pointer to the PKCS#7 SignedData
+                                    blob.
+  @param[in]     AuthDataSize       Size of AuthData in bytes.
+  @param[out]    TrustAnchorX509    Receives a newly allocated buffer
+                                    holding the matching X.509 cert in
+                                    DER form.
+  @param[out]    TrustAnchorX509Size Receives the certificate length.
+
+  @retval EFI_SUCCESS            Match found.
+  @retval EFI_NOT_FOUND          No certificate matched.
+  @retval EFI_INVALID_PARAMETER  Bad parameter or malformed AuthData.
+  @retval EFI_OUT_OF_RESOURCES   Memory allocation failed.
+  @retval EFI_UNSUPPORTED        Hash algorithm or interface not supported.
+
+  @since 1.1
+  @ingroup PKCS
+**/
+EFI_STATUS
+EFIAPI
+GetTrustAnchorX509FromAuthData (
+  IN OUT VOID         **CacheHandle  OPTIONAL,
+  IN  CONST EFI_GUID  *TbsHashAlgorithm,
+  IN  CONST UINT8     *TbsCertHash,
+  IN  UINTN           TbsCertHashSize,
+  IN  CONST UINT8     *AuthData,
+  IN  UINTN           AuthDataSize,
+  OUT UINT8           **TrustAnchorX509,
+  OUT UINTN           *TrustAnchorX509Size
+  )
+{
+  CALL_CRYPTO_SERVICE (GetTrustAnchorX509FromAuthData, (CacheHandle, TbsHashAlgorithm, TbsCertHash, TbsCertHashSize, AuthData, AuthDataSize, TrustAnchorX509, TrustAnchorX509Size), EFI_UNSUPPORTED, 1, 1);
+}
+
+/**
+  Release a trust-anchor cache previously allocated by
+  GetTrustAnchorX509FromAuthData().
+
+  @param[in]  CacheHandle  Cache handle, or NULL.
+
+  @since 1.1
+  @ingroup PKCS
+**/
+VOID
+EFIAPI
+FreeTrustAnchorX509Cache (
+  IN  VOID  *CacheHandle  OPTIONAL
+  )
+{
+  if (CacheHandle == NULL) {
+    return;
+  }
+
+  CALL_VOID_CRYPTO_SERVICE (FreeTrustAnchorX509Cache, (CacheHandle), 1, 1);
+}
+
+/**
+  Verify a PE/COFF Authenticode signature and optionally return the
+  verified signer chain. See BaseCryptLib.h AuthenticodeVerifyEx().
+**/
+EFI_STATUS
+EFIAPI
+AuthenticodeVerifyEx (
+  IN  CONST UINT8  *AuthData,
+  IN  UINTN        AuthDataSize,
+  IN  CONST UINT8  *TrustedCert,
+  IN  UINTN        CertSize,
+  IN  CONST UINT8  *ImageHash,
+  IN  UINTN        HashSize,
+  OUT UINT8        **CertChain      OPTIONAL,
+  OUT UINTN        *CertChainSize   OPTIONAL
+  )
+{
+  CALL_CRYPTO_SERVICE (AuthenticodeVerifyEx, (AuthData, AuthDataSize, TrustedCert, CertSize, ImageHash, HashSize, CertChain, CertChainSize), EFI_UNSUPPORTED, 1, 1);
+}
+
+/**
+  Determine the image-hash algorithm used by an Authenticode signature.
+
+  @param[in]   AuthData      Pointer to the PKCS#7 SignedData blob.
+  @param[in]   AuthDataSize  Size of AuthData in bytes.
+  @param[out]  HashType      On success, receives the hash-algorithm
+                             GUID identifying the digest algorithm.
+
+  @retval EFI_SUCCESS            The hash algorithm was identified.
+  @retval EFI_INVALID_PARAMETER  Bad parameter or malformed AuthData.
+  @retval EFI_UNSUPPORTED        Unrecognized digest algorithm, or
+                                 interface not supported.
+
+  @since 1.1
+  @ingroup PKCS
+**/
+EFI_STATUS
+EFIAPI
+GetAuthenticodeHashAlgorithm (
+  IN  CONST UINT8  *AuthData,
+  IN  UINTN        AuthDataSize,
+  OUT EFI_GUID     *HashType
+  )
+{
+  CALL_CRYPTO_SERVICE (GetAuthenticodeHashAlgorithm, (AuthData, AuthDataSize, HashType), EFI_UNSUPPORTED, 1, 1);
+}
+
+/**
+  Compute the digest of a buffer using a generic hash-algorithm GUID.
+  See BaseCryptLib.h HashAllByGuid().
+**/
+EFI_STATUS
+EFIAPI
+HashAllByGuid (
+  IN  CONST EFI_GUID  *HashType,
+  IN  CONST VOID      *Buffer,
+  IN  UINTN           BufferSize,
+  OUT UINT8           *Digest,
+  OUT UINTN           *DigestSize
+  )
+{
+  CALL_CRYPTO_SERVICE (HashAllByGuid, (HashType, Buffer, BufferSize, Digest, DigestSize), EFI_UNSUPPORTED, 1, 1);
+}
+
+/**
   Encrypts a blob using PKCS1v2 (RSAES-OAEP) schema. On success, will return the
   encrypted message in a newly allocated buffer.
 
@@ -2870,6 +3044,51 @@ Pkcs7Verify (
   )
 {
   CALL_CRYPTO_SERVICE (Pkcs7Verify, (P7Data, P7Length, TrustedCert, CertLength, InData, DataLength), FALSE, 1, 0);
+}
+
+/**
+  See BaseCryptLib.h CmsGetSignerInfoNum().
+**/
+UINTN
+EFIAPI
+CmsGetSignerInfoNum (
+  IN  CONST UINT8  *P7Data,
+  IN  UINTN        P7Length
+  )
+{
+  CALL_CRYPTO_SERVICE (CmsGetSignerInfoNum, (P7Data, P7Length), 0, 1, 1);
+}
+
+/**
+  See BaseCryptLib.h CmsVerify().
+**/
+BOOLEAN
+EFIAPI
+CmsVerify (
+  IN  CONST UINT8  *P7Data,
+  IN  UINTN        P7Length,
+  IN  CONST UINT8  *TrustedCert,
+  IN  UINTN        CertLength,
+  IN  CONST UINT8  *InData,
+  IN  UINTN        DataLength,
+  OUT UINT8        **SignerChain      OPTIONAL,
+  OUT UINTN        *SignerChainSize   OPTIONAL
+  )
+{
+  if (SignerChain != NULL) {
+    *SignerChain = NULL;
+  }
+
+  if (SignerChainSize != NULL) {
+    *SignerChainSize = 0;
+  }
+
+  if ((SignerChain == NULL) != (SignerChainSize == NULL)) {
+    return FALSE;
+  }
+
+  // The provider validates the message, trust anchor, content and lengths.
+  CALL_CRYPTO_SERVICE (CmsVerify, (P7Data, P7Length, TrustedCert, CertLength, InData, DataLength, SignerChain, SignerChainSize), FALSE, 1, 1);
 }
 
 /**
@@ -4728,6 +4947,19 @@ X509GetSignatureAlgorithm (
   )
 {
   CALL_CRYPTO_SERVICE (X509GetSignatureAlgorithm, (Cert, CertSize, Oid, OidSize), FALSE, 1, 0);
+}
+
+/**
+  See BaseCryptLib.h X509IsPublicKeySupported().
+**/
+BOOLEAN
+EFIAPI
+X509IsPublicKeySupported (
+  IN CONST UINT8  *Cert,
+  IN UINTN        CertSize
+  )
+{
+  CALL_CRYPTO_SERVICE (X509IsPublicKeySupported, (Cert, CertSize), FALSE, 1, 1);
 }
 
 /**

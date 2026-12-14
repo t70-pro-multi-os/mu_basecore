@@ -333,24 +333,69 @@ typedef struct {
   UINT64                         ResourceLength;
 } EFI_HOB_RESOURCE_DESCRIPTOR;
 
-/// PI Spec Status: Pending.
-/// This change is checked in as a code first approach. The PI spec will be updated
-/// to reflect this change in the future.
 ///
 /// Describes the resource properties and memory attributes
-/// of all fixed, nonrelocatable resource ranges found on the
+/// of all fixed, non-relocatable resource ranges found on the
 /// processor host bus during the HOB producer phase.
+///
+/// The fields from Header through ResourceLength have the same binary layout
+/// as EFI_HOB_RESOURCE_DESCRIPTOR. Consumers may use the
+/// EFI_HOB_RESOURCE_DESCRIPTOR2 layout to access these common fields in either
+/// version. Consumers must check Header.HobType before accessing
+/// ResourceMemoryAttributes because that field is present only in version 2.
 ///
 typedef struct {
   ///
-  /// The HOB generic header. Header.HobType = EFI_HOB_TYPE_RESOURCE_DESCRIPTOR.
+  /// The HOB generic header. Header.HobType = EFI_HOB_TYPE_RESOURCE_DESCRIPTOR2.
   ///
-  EFI_HOB_RESOURCE_DESCRIPTOR    V1;
+  EFI_HOB_GENERIC_HEADER         Header;
+  ///
+  /// A GUID representing the owner of the resource. This GUID is used by HOB
+  /// consumer phase components to correlate device ownership of a resource.
+  ///
+  EFI_GUID                       Owner;
+  ///
+  /// The resource type as defined by EFI_RESOURCE_TYPE.
+  ///
+  EFI_RESOURCE_TYPE              ResourceType;
+  ///
+  /// Resource Capabilities as defined by EFI_RESOURCE_ATTRIBUTE_TYPE.
+  ///
+  EFI_RESOURCE_ATTRIBUTE_TYPE    ResourceCapabilities;
+  ///
+  /// The physical start address of the resource region.
+  ///
+  EFI_PHYSICAL_ADDRESS           PhysicalStart;
+  ///
+  /// The number of bytes of the resource region.
+  ///
+  UINT64                         ResourceLength;
   ///
   /// The memory attributes (paging and caching) of the resource region.
   ///
-  UINT64                         Attributes;
-} EFI_HOB_RESOURCE_DESCRIPTOR_V2;
+  UINT64                         ResourceMemoryAttributes;
+} EFI_HOB_RESOURCE_DESCRIPTOR2;
+
+STATIC_ASSERT (
+  OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR, Owner) == OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR2, Owner),
+  "Resource Descriptor HOB owner fields must have the same offset"
+  );
+STATIC_ASSERT (
+  OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR, ResourceType) == OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR2, ResourceType),
+  "Resource Descriptor HOB resource type fields must have the same offset"
+  );
+STATIC_ASSERT (
+  OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR, ResourceAttribute) == OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR2, ResourceCapabilities),
+  "Resource Descriptor HOB capability fields must have the same offset"
+  );
+STATIC_ASSERT (
+  OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR, PhysicalStart) == OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR2, PhysicalStart),
+  "Resource Descriptor HOB physical start fields must have the same offset"
+  );
+STATIC_ASSERT (
+  sizeof (EFI_HOB_RESOURCE_DESCRIPTOR) == OFFSET_OF (EFI_HOB_RESOURCE_DESCRIPTOR2, ResourceMemoryAttributes),
+  "Resource Descriptor HOB common fields must have the same size"
+  );
 
 ///
 /// Allows writers of executable content in the HOB producer phase to
@@ -525,6 +570,6 @@ typedef union {
   EFI_HOB_CPU                            *Cpu;
   EFI_HOB_MEMORY_POOL                    *Pool;
   EFI_HOB_UEFI_CAPSULE                   *Capsule;
-  EFI_HOB_RESOURCE_DESCRIPTOR_V2         *ResourceDescriptorV2;
+  EFI_HOB_RESOURCE_DESCRIPTOR2           *ResourceDescriptor2;
   UINT8                                  *Raw;
 } EFI_PEI_HOB_POINTERS;

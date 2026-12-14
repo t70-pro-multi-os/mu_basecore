@@ -1,195 +1,273 @@
 /** @file
-  The internal header file includes the common header files, defines
-  internal structure and functions used by ImageVerificationLib.
+  Internal declarations for the DXE Image Verification Library.
 
-Copyright (c) 2009 - 2014, Intel Corporation. All rights reserved.<BR>
-SPDX-License-Identifier: BSD-2-Clause-Patent
+  This header is consumed by the library's source files (and its unit
+  tests) to share prototypes for the constructor and the Security2
+  verification handler.
 
+  Copyright (C) Microsoft Corporation.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #pragma once
 
-#include <Library/UefiDriverEntryPoint.h>
-#include <Library/DebugLib.h>
-#include <Library/BaseMemoryLib.h>
-#include <Library/UefiBootServicesTableLib.h>
-#include <Library/UefiRuntimeServicesTableLib.h>
-#include <Library/UefiLib.h>
+#include <Uefi.h>
+#include <UefiSecureBoot.h>
+#include <Guid/ImageAuthentication.h>
+#include <IndustryStandard/PeImage.h>
+#include <Library/SecureBootVariableLib.h>
 #include <Library/BaseLib.h>
-#include <Library/MemoryAllocationLib.h>
 #include <Library/BaseCryptLib.h>
-#include <Library/PcdLib.h>
-#include <Library/DevicePathLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/DebugLib.h>
 #include <Library/SecurityManagementLib.h>
-#include <Library/PeCoffLib.h>
+#include <Library/AuthenticodeLib.h>
+#include <Pi/PiFirmwareFile.h>
+#include <Pi/PiFirmwareVolume.h>
 #include <Protocol/FirmwareVolume2.h>
 #include <Protocol/DevicePath.h>
-#include <Protocol/BlockIo.h>
-#include <Protocol/SimpleFileSystem.h>
-#include <Protocol/VariableWrite.h>
-#include <Guid/ImageAuthentication.h>
-#include <Guid/AuthenticatedVariableFormat.h>
-#include <IndustryStandard/PeImage.h>
-
-#define EFI_CERT_TYPE_RSA2048_SHA256_SIZE  256
-#define EFI_CERT_TYPE_RSA2048_SIZE         256
-#define MAX_NOTIFY_STRING_LEN              64
-#define TWO_BYTE_ENCODE                    0x82
-
-#define ALIGNMENT_SIZE  8
-#define ALIGN_SIZE(a)  (((a) % ALIGNMENT_SIZE) ? ALIGNMENT_SIZE - ((a) % ALIGNMENT_SIZE) : 0)
-
-//
-// Image type definitions
-//
-#define IMAGE_UNKNOWN               0x00000000
-#define IMAGE_FROM_FV               0x00000001
-#define IMAGE_FROM_OPTION_ROM       0x00000002
-#define IMAGE_FROM_REMOVABLE_MEDIA  0x00000003
-#define IMAGE_FROM_FIXED_MEDIA      0x00000004
+#include <Protocol/Hash.h>
+#include <Library/ImageSecureBootVerificationResultTableLib.h>
 
 //
 // Authorization policy bit definition
 //
-#define ALWAYS_EXECUTE                       0x00000000
-#define NEVER_EXECUTE                        0x00000001
-#define ALLOW_EXECUTE_ON_SECURITY_VIOLATION  0x00000002
-#define DEFER_EXECUTE_ON_SECURITY_VIOLATION  0x00000003
-#define DENY_EXECUTE_ON_SECURITY_VIOLATION   0x00000004
-#define QUERY_USER_ON_SECURITY_VIOLATION     0x00000005
+#define ALWAYS_EXECUTE                      0x00000000
+#define DENY_EXECUTE_ON_SECURITY_VIOLATION  0x00000001
 
 //
-// Support hash types
+// Image type definitions
 //
-#define HASHALG_SHA1    0x00000000
-#define HASHALG_SHA224  0x00000001
-#define HASHALG_SHA256  0x00000002
-#define HASHALG_SHA384  0x00000003
-#define HASHALG_SHA512  0x00000004
-#define HASHALG_MAX     0x00000005
+#define IMAGE_UNKNOWN  0x00000000
+#define IMAGE_FROM_FV  0x00000001
 
-//
-// Set max digest size as SHA512 Output (64 bytes) by far
-//
 #define MAX_DIGEST_SIZE  SHA512_DIGEST_SIZE
+
 //
-//
-// PKCS7 Certificate definition
+// The SBRT decision and decisive certificate's TBS thumbprint.
 //
 typedef struct {
-  WIN_CERTIFICATE    Hdr;
-  UINT8              CertData[1];
-} WIN_CERTIFICATE_EFI_PKCS;
+  UINT32      Status;
+  EFI_GUID    ThumbprintAlgorithm;
+  UINT8       Thumbprint[MAX_DIGEST_SIZE];
+  UINTN       ThumbprintSize;
+} SIGNATURE_VERIFICATION_INFO;
+
+typedef struct {
+  CONST EFI_GUID    *Algorithm;
+  CONST CHAR8       *Oid;
+} IMAGE_DIGEST_ALGORITHM;
+
+GLOBAL_REMOVE_IF_UNREFERENCED STATIC CONST IMAGE_DIGEST_ALGORITHM  mImageDigestAlgorithms[] = {
+  { &gEfiHashAlgorithmSha256Guid, "2.16.840.1.101.3.4.2.1" },
+  { &gEfiHashAlgorithmSha384Guid, "2.16.840.1.101.3.4.2.2" },
+  { &gEfiHashAlgorithmSha512Guid, "2.16.840.1.101.3.4.2.3" }
+};
+
+//
+// One supported signature-list type for the database visitors: its EFI_SIGNATURE_LIST SignatureType,
+// the algorithm its entries are hashed under (NULL for a full-certificate type, which carries a DER
+// certificate rather than a digest), and the per-entry SignatureOwner size (sizeof (EFI_GUID) for a
+// V1 EFI_SIGNATURE_DATA type, 0 for a V2 EFI_SIGNATURE_V2_DATA type), and digest size
+// (0 for a full-certificate type).
+//
+typedef struct {
+  CONST EFI_GUID    *SignatureType;
+  CONST EFI_GUID    *HashAlgorithm;
+  UINTN             OwnerSize;
+  UINTN             DigestSize;
+} SIGNATURE_TYPE_MAP;
+
+//
+// The image-hash signature types (EFI_CERT_SHA* / EFI_CERT_V2_SHA*) a hash-membership search may
+// match, each mapped to its hash algorithm and owner size.
+//
+GLOBAL_REMOVE_IF_UNREFERENCED STATIC CONST SIGNATURE_TYPE_MAP  mImageHashSignatures[] = {
+  { &gEfiCertSha256Guid,   &gEfiHashAlgorithmSha256Guid, sizeof (EFI_GUID), SHA256_DIGEST_SIZE },
+  { &gEfiCertV2Sha256Guid, &gEfiHashAlgorithmSha256Guid, 0,                 SHA256_DIGEST_SIZE },
+  { &gEfiCertSha384Guid,   &gEfiHashAlgorithmSha384Guid, sizeof (EFI_GUID), SHA384_DIGEST_SIZE },
+  { &gEfiCertV2Sha384Guid, &gEfiHashAlgorithmSha384Guid, 0,                 SHA384_DIGEST_SIZE },
+  { &gEfiCertSha512Guid,   &gEfiHashAlgorithmSha512Guid, sizeof (EFI_GUID), SHA512_DIGEST_SIZE },
+  { &gEfiCertV2Sha512Guid, &gEfiHashAlgorithmSha512Guid, 0,                 SHA512_DIGEST_SIZE },
+};
+
+//
+// The X.509 TBS-cert-hash signature types (EFI_CERT_X509_SHA* / EFI_CERT_V2_X509_SHA*) a
+// hash-membership search may match.
+//
+GLOBAL_REMOVE_IF_UNREFERENCED STATIC CONST SIGNATURE_TYPE_MAP  mTbsHashSignatures[] = {
+  { &gEfiCertX509Sha256Guid,   &gEfiHashAlgorithmSha256Guid, sizeof (EFI_GUID), SHA256_DIGEST_SIZE },
+  { &gEfiCertV2X509Sha256Guid, &gEfiHashAlgorithmSha256Guid, 0,                 SHA256_DIGEST_SIZE },
+  { &gEfiCertX509Sha384Guid,   &gEfiHashAlgorithmSha384Guid, sizeof (EFI_GUID), SHA384_DIGEST_SIZE },
+  { &gEfiCertV2X509Sha384Guid, &gEfiHashAlgorithmSha384Guid, 0,                 SHA384_DIGEST_SIZE },
+  { &gEfiCertX509Sha512Guid,   &gEfiHashAlgorithmSha512Guid, sizeof (EFI_GUID), SHA512_DIGEST_SIZE },
+  { &gEfiCertV2X509Sha512Guid, &gEfiHashAlgorithmSha512Guid, 0,                 SHA512_DIGEST_SIZE },
+};
+
+//
+// The full X.509 certificate signature types (EFI_CERT_X509 / EFI_CERT_V2_X509) and their per-entry
+// SignatureOwner size, reusing SIGNATURE_TYPE_MAP with a NULL hash-algorithm column: these carry a
+// DER certificate rather than a digest, so they are never hashed.
+//
+GLOBAL_REMOVE_IF_UNREFERENCED STATIC CONST SIGNATURE_TYPE_MAP  mX509CertSignatures[] = {
+  { &gEfiCertX509Guid,   NULL, sizeof (EFI_GUID), 0 },
+  { &gEfiCertV2X509Guid, NULL, 0,                 0 },
+};
+
+//
+// An authority entry drawn from a signature database.
+//
+// Data is an owned, pool-allocated V1 EFI_SIGNATURE_DATA: a 16-byte SignatureOwner followed by the
+// authorizing (`db`) or revoking (`dbx`) X.509 certificate. It is built with BuildImageAuthority ()
+// and released with FreeImageAuthority (); Size is its total length in bytes. Data is NULL and Size
+// is 0 when no authority applies.
+//
+// The SignatureOwner is copied from the matching V1 signature-list entry, or zeroed when that entry
+// used the V2 (EFI_SIGNATURE_V2_DATA) layout. When the matching entry is a TBS cert-hash, the
+// reconstructed certificate - not the hash - is stored.
+//
+// SignatureType is the signature-type GUID of the authorizing `db` list the Data entry came from
+// (the EFI_SIGNATURE_LIST.SignatureType); it is zeroed when no authority applies.
+//
+typedef struct {
+  EFI_SIGNATURE_DATA    *Data;
+  UINTN                 Size;
+  EFI_GUID              SignatureType;
+} IMAGE_AUTHORITY;
+
+//
+// A single Secure Boot authority entry that has been measured into PCR 7.
+// VariableName / VendorGuid reference canonical storage owned by the library;
+// Data is a pool-allocated copy of the EFI_SIGNATURE_DATA that authorized an
+// image.
+//
+typedef struct {
+  CHAR16      *VariableName;
+  EFI_GUID    *VendorGuid;
+  VOID        *Data;
+  UINTN       Size;
+} MEASURED_VARIABLE;
+
+//
+// Tracks the set of authority entries that have been measured into PCR 7
+// during this boot so that no single entry is measured more than once. The
+// only instance of this structure is the module global owned by Measurement.c
+// and obtained through GetMeasuredAuthorities ().
+//
+typedef struct {
+  MEASURED_VARIABLE    *List;
+  UINTN                Count;
+  UINTN                Max;
+} MEASURED_AUTHORITIES;
+
+typedef struct {
+  VOID        *Image;
+  UINT32      Status;
+  EFI_GUID    DigestAlgorithm;
+} IMAGE_VERIFICATION_INFO;
 
 /**
-  Retrieves the size, in bytes, of the context buffer required for hash operations.
+  Return the module-global authority measurement state.
 
-  @return  The size, in bytes, of the context buffer required for hash operations.
+  The returned pointer references storage that persists for the lifetime of
+  the module so that measurement de-duplication is maintained across every
+  image the verification handler processes.
 
+  @return  Pointer to the module-global MEASURED_AUTHORITIES instance.
 **/
-typedef
-UINTN
-(EFIAPI *HASH_GET_CONTEXT_SIZE)(
+MEASURED_AUTHORITIES *
+GetMeasuredAuthorities (
   VOID
   );
 
 /**
-  Initializes user-supplied memory pointed by HashContext as hash context for
-  subsequent use.
+  Measure a Secure Boot authority entry into PCR 7, skipping entries that have
+  already been measured this boot.
 
-  If HashContext is NULL, then ASSERT().
+  If VariableName / VendorGuid do not identify a Secure Boot authority
+  variable, or the supplied data has already been measured, the call is a
+  no-op. Otherwise the data is measured via TpmMeasureAndLogData and recorded
+  in Measured so subsequent identical entries are not measured again.
 
-  @param[in, out]  HashContext  Pointer to  Context being initialized.
-
-  @retval TRUE   HASH context initialization succeeded.
-  @retval FALSE  HASH context initialization failed.
-
+  @param[in,out]  Measured      Authority measurement state to consult and update.
+  @param[in]      VariableName  Name of the variable that authorized the image.
+  @param[in]      VendorGuid    Vendor GUID of the variable that authorized the image.
+  @param[in]      Authority     The `db` authority that authorized the image, whose Data / Size
+                                identify the EFI_SIGNATURE_DATA entry to measure.
 **/
-typedef
-BOOLEAN
-(EFIAPI *HASH_INIT)(
-  IN OUT  VOID  *HashContext
+VOID
+SecureBootHook (
+  IN OUT MEASURED_AUTHORITIES   *Measured,
+  IN     CHAR16                 *VariableName,
+  IN     EFI_GUID               *VendorGuid,
+  IN     CONST IMAGE_AUTHORITY  *Authority
   );
 
 /**
-  Performs digest on a data buffer of the specified length. This function can
-  be called multiple times to compute the digest of long or discontinuous data streams.
+  Provide verification service for signed images, which include both signature validation
+  and platform policy control. For signature types, both UEFI WIN_CERTIFICATE_UEFI_GUID and
+  MSFT Authenticode type signatures are supported.
 
-  If HashContext is NULL, then ASSERT().
+  In this implementation, only verify external executables when in USER MODE.
+  Executables from FV is bypass, so pass in AuthenticationStatus is ignored.
 
-  @param[in, out]  HashContext  Pointer to the MD5 context.
-  @param[in]       Data         Pointer to the buffer containing the data to be hashed.
-  @param[in]       DataLength   Length of Data buffer in bytes.
+  The image verification policy is:
+    If the image is signed,
+      At least one valid signature or at least one hash value of the image must match a record
+      in the security database "db", and no valid signature nor any hash value of the image may
+      be reflected in the security database "dbx".
+    Otherwise, the image is not signed,
+      The hash value of the image must match a record in the security database "db", and
+      not be reflected in the security data base "dbx".
 
-  @retval TRUE     HASH data digest succeeded.
-  @retval FALSE    Invalid HASH context. After HashFinal function has been called, the
-                   HASH context cannot be reused.
+  Caution: This function may receive untrusted input.
+  PE/COFF image is external input, so this function will validate its data structure
+  within this image buffer before use.
+
+  @param[in]    AuthenticationStatus
+                           This is the authentication status returned from the security
+                           measurement services for the input file.
+  @param[in]    File       Device path of the image, or NULL if its origin is unknown.
+  @param[in]    FileBuffer Buffer containing the image to verify.
+  @param[in]    FileSize   Size of FileBuffer in bytes.
+  @param[in]    BootPolicy A boot policy that was used to call LoadImage() UEFI service.
+
+  @retval EFI_SUCCESS            The file specified by DevicePath and non-NULL
+                                 FileBuffer did authenticate, and the platform policy dictates
+                                 that the DXE Foundation may use the file.
+  @retval EFI_SUCCESS            The device path specified by NULL device path DevicePath
+                                 and non-NULL FileBuffer did authenticate, and the platform
+                                 policy dictates that the DXE Foundation may execute the image in
+                                 FileBuffer.
+  @retval EFI_ACCESS_DENIED      The file specified by File and FileBuffer did not
+                                 authenticate, and the DXE Foundation may not use File. The
+                                 image has been added to the file execution table.
+  @retval EFI_INVALID_PARAMETER  File and FileBuffer are both NULL.
 
 **/
-typedef
-BOOLEAN
-(EFIAPI *HASH_UPDATE)(
-  IN OUT  VOID        *HashContext,
-  IN      CONST VOID  *Data,
-  IN      UINTN       DataLength
+EFI_STATUS
+EFIAPI
+DxeImageVerificationHandler (
+  IN  UINT32                          AuthenticationStatus,
+  IN  CONST EFI_DEVICE_PATH_PROTOCOL  *File  OPTIONAL,
+  IN  VOID                            *FileBuffer,
+  IN  UINTN                           FileSize,
+  IN  BOOLEAN                         BootPolicy
   );
 
 /**
-  Completes hash computation and retrieves the digest value into the specified
-  memory. After this function has been called, the context cannot be used again.
+  Register security measurement handler.
 
-  If HashContext is NULL, then ASSERT().
-  If HashValue is NULL, then ASSERT().
+  @param  ImageHandle   ImageHandle of the loaded driver.
+  @param  SystemTable   Pointer to the EFI System Table.
 
-  @param[in, out]  HashContext  Pointer to the MD5 context
-  @param[out]      HashValue    Pointer to a buffer that receives the HASH digest
-                                value.
-
-  @retval TRUE   HASH digest computation succeeded.
-  @retval FALSE  HASH digest computation failed.
-
+  @retval EFI_SUCCESS   The handlers were registered successfully.
 **/
-typedef
-BOOLEAN
-(EFIAPI *HASH_FINAL)(
-  IN OUT  VOID   *HashContext,
-  OUT     UINT8  *HashValue
+EFI_STATUS
+EFIAPI
+DxeImageVerificationLibConstructor (
+  IN  EFI_HANDLE        ImageHandle,
+  IN  EFI_SYSTEM_TABLE  *SystemTable
   );
-
-//
-// Hash Algorithm Table
-//
-typedef struct {
-  //
-  // Name for Hash Algorithm
-  //
-  CHAR16                   *Name;
-  //
-  // Digest Length
-  //
-  UINTN                    DigestLength;
-  //
-  // Hash Algorithm OID ASN.1 Value
-  //
-  UINT8                    *OidValue;
-  //
-  // Length of Hash OID Value
-  //
-  UINTN                    OidLength;
-  //
-  // Pointer to Hash GetContentSize function
-  //
-  HASH_GET_CONTEXT_SIZE    GetContextSize;
-  //
-  // Pointer to Hash Init function
-  //
-  HASH_INIT                HashInit;
-  //
-  // Pointer to Hash Update function
-  //
-  HASH_UPDATE              HashUpdate;
-  //
-  // Pointer to Hash Final function
-  //
-  HASH_FINAL               HashFinal;
-} HASH_TABLE;

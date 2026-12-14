@@ -1,1609 +1,1440 @@
 /** @file
-  Unit tests for the implementation of DxeImageVerificationLib.
+  Unit and integration tests for the top-level image verification flow.
+
+  These tests exercise ValidateImage, DxeImageVerificationHandler, and
+  DxeImageVerificationLibConstructor using synthetic signature databases,
+  WIN_CERTIFICATE entries, and PE/COFF images.
 
   Copyright (c) 2025, Yandex. All rights reserved.
+  Copyright (C) Microsoft Corporation. All rights reserved.
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
-#include <GoogleTest/Library/MockDevicePathLib.h>
+#include <Library/GoogleTestLib.h>
+#include <GoogleTest/Library/MockBaseCryptLib.h>
+#include <GoogleTest/Library/MockSecureBootVariableLib.h>
+#include <GoogleTest/Library/MockSecurityManagementLib.h>
+#include <GoogleTest/Library/MockTpmMeasurementLib.h>
 #include <GoogleTest/Library/MockUefiBootServicesTableLib.h>
 #include <GoogleTest/Library/MockUefiLib.h>
-#include <GoogleTest/Library/MockUefiRuntimeServicesTableLib.h>
-#include <Library/GoogleTestLib.h>
+#include <GoogleTest/Library/MockDevicePathLib.h>
+
+#include <vector>
 
 extern "C" {
-  #include "Library/MemoryAllocationLib.h"
-  #include <Library/BaseLib.h>
-  #include <Library/DebugLib.h>
   #include <Uefi.h>
+  #include <Guid/ImageAuthentication.h>
+  #include <Guid/WinCertificate.h>
+  #include <IndustryStandard/PeImage.h>
+  #include <IndustryStandard/UefiTcgPlatform.h>
+  #include <Library/BaseMemoryLib.h>
+  #include <Library/MemoryAllocationLib.h>
+  #include "../DxeImageVerificationLib.h"
 
-  #include "DxeImageVerificationLibGoogleTest.h"
+  EFI_STATUS
+  ValidateImage (
+    IN     CONST VOID               *AuthenticodeImage,
+    IN     UINTN                    AuthenticodeImageSize,
+    IN     CONST UINT8              *WinCertificates,
+    IN     UINTN                    WinCertificatesLength,
+    IN OUT MEASURED_AUTHORITIES     *Measured,
+    IN OUT IMAGE_VERIFICATION_INFO  *Info
+    );
 }
 
-//////////////////////////////////////////////////////////////////////////////
-void
-PrepareCertList (
-  UINTN               Size,
-  UINTN               BufferSize,
-  CONST EFI_GUID      *SignatureType,
-  CONST UINT8         *Src,
-  EFI_SIGNATURE_LIST  *Dst
+using ::testing::_;
+using ::testing::Invoke;
+using ::testing::Return;
+
+static constexpr UINT32  kDosHeaderSize    = sizeof (EFI_IMAGE_DOS_HEADER);
+static constexpr UINT32  kPeCoffOffset     = kDosHeaderSize;
+static constexpr UINT32  kSizeOfHeaders    = 0x200;
+static constexpr UINT32  kSizeOfImage      = 0x400;
+static constexpr UINTN   kSha256DigestSize = 32;
+
+static EFI_DEVICE_PATH_PROTOCOL  mDevicePath = {
+  END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { sizeof (EFI_DEVICE_PATH_PROTOCOL), 0 }
+};
+static UINT8                     mAuthenticodeImage[16] = { 0 };
+
+/**
+  Build a single-list signature database containing one V1 entry.
+
+  @param[in]  SignatureType  Signature type for the list.
+  @param[in]  Payload        Entry payload placed after the SignatureOwner.
+
+  @return  The complete EFI_SIGNATURE_LIST byte buffer.
+**/
+static std::vector<UINT8>
+BuildSignatureDatabase (
+  IN CONST EFI_GUID            &SignatureType,
+  IN CONST std::vector<UINT8>  &Payload
   )
 {
-  Dst->SignatureListSize   = (UINT32)BufferSize;
-  Dst->SignatureSize       = (UINT32)(sizeof (EFI_SIGNATURE_DATA) - 1 + Size);
-  Dst->SignatureHeaderSize = 0;
-  CopyGuid (&Dst->SignatureType, SignatureType);
+  UINT32              SignatureSize;
+  UINT32              ListSize;
+  std::vector<UINT8>  Database;
+  EFI_SIGNATURE_LIST  *List;
+  EFI_SIGNATURE_DATA  *Entry;
 
-  EFI_SIGNATURE_DATA  *Data = (EFI_SIGNATURE_DATA *)(Dst + 1);
+  SignatureSize = (UINT32)(sizeof (EFI_GUID) + Payload.size ());
+  ListSize      = (UINT32)(sizeof (EFI_SIGNATURE_LIST) + SignatureSize);
+  Database.resize (ListSize, 0);
 
-  CopyGuid (&Data->SignatureOwner, &gEfiGlobalVariableGuid);
-  CopyMem (&Data->SignatureData[0], Src, Size);
+  List = (EFI_SIGNATURE_LIST *)Database.data ();
+  CopyGuid (&List->SignatureType, &SignatureType);
+  List->SignatureListSize   = ListSize;
+  List->SignatureHeaderSize = 0;
+  List->SignatureSize       = SignatureSize;
+
+  Entry = (EFI_SIGNATURE_DATA *)(Database.data () + sizeof (EFI_SIGNATURE_LIST));
+  CopyMem (Entry->SignatureData, Payload.data (), Payload.size ());
+
+  return Database;
 }
 
-void
-ExpectBeforeHashCheck (
-  MockUefiBootServicesTableLib     &BsMock,
-  MockDevicePathLib                &DevicePathMock,
-  MockUefiRuntimeServicesTableLib  &RtServicesMock
+/**
+  Return a GetVariable2 mock action that allocates a copy of Payload.
+
+  @param[in]  Payload  Variable contents returned by the action.
+
+  @return  A GoogleMock action for GetVariable2.
+**/
+static auto
+ReturnVariablePayload (
+  IN CONST std::vector<UINT8>  &Payload
   )
 {
-  // Skip all checks that are called before hash verification. This also applies
-  // to signed binary files, as no additional mocks are needed before the
-  // signature verification starts.
+  return Invoke (
+           [Payload] (
+                      IN CONST CHAR16    *Name,
+                      IN CONST EFI_GUID  *Guid,
+                      OUT      VOID      **Value,
+                      OUT      UINTN     *Size
+           ) -> EFI_STATUS {
+    (VOID)Name;
+    (VOID)Guid;
 
-  // Do not allocate on stack
-  static UINT8  SetupMode = SECURE_BOOT_MODE_ENABLE;
+    *Value = AllocateCopyPool (Payload.size (), Payload.data ());
+    if (*Value == NULL) {
+      return EFI_OUT_OF_RESOURCES;
+    }
 
-  EXPECT_CALL (BsMock, gBS_LocateDevicePath)
-    .Times (3)
-    .WillRepeatedly (testing::Return (EFI_NOT_FOUND));
-  EXPECT_CALL (DevicePathMock, IsDevicePathEndType)
-    .WillOnce (testing::Return ((BOOLEAN)TRUE));
-
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_SECURE_BOOT_MODE_NAME),
-      BufferEq (&gEfiGlobalVariableGuid, sizeof (EFI_GUID)),
-      testing::NotNull (),
-      testing::Pointee (testing::Eq (sizeof (SetupMode))),
-      testing::NotNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (sizeof (SetupMode)),
-                  SetArgBuffer<4> (&SetupMode, sizeof (SetupMode)),
-                  testing::Return (EFI_SUCCESS)
-                  )
-       );
-}
-
-void
-ExpectHashCheckSkip (
-  MockUefiRuntimeServicesTableLib  &RtServicesMock,
-  int                              n
-  )
-{
-  // Here, the cycle and WillOnce are used because InSequence must be specified
-  // in the main function. When using InSequence, Times will retire.
-  for (int i = 0; i < n; i++) {
-    // Return ‘not found’ for DBx to exit from the first
-    // IsSignatureFoundInDatabase
-    EXPECT_CALL (
-      RtServicesMock,
-      gRT_GetVariable (
-        Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-        BufferEq (
-          &gEfiImageSecurityDatabaseGuid,
-          sizeof (EFI_GUID)
-          ),
-        testing::IsNull (),
-        testing::Pointee (testing::Eq ((UINTN)0)),
-        testing::IsNull ()
-        )
-      )
-      .WillOnce (testing::Return (EFI_NOT_FOUND));
-
-    // IsFound is false, EFI_NOT_FOUND will proceed to the next algorithm
-    EXPECT_CALL (
-      RtServicesMock,
-      gRT_GetVariable (
-        Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-        BufferEq (
-          &gEfiImageSecurityDatabaseGuid,
-          sizeof (EFI_GUID)
-          ),
-        testing::IsNull (),
-        testing::Pointee (testing::Eq ((UINTN)0)),
-        testing::IsNull ()
-        )
-      )
-      .WillOnce (testing::Return (EFI_NOT_FOUND));
+    *Size = Payload.size ();
+    return EFI_SUCCESS;
   }
+           );
 }
 
-template <size_t N>
-void
-ExpectHashDBValue (
-  MockUefiRuntimeServicesTableLib  &RtServicesMock,
-  UINT8 (&CertListBuffer)[N],
-  UINTN                            BufferSize
+/**
+  Return a HashAllByGuid mock action that emits Digest as a SHA-256 hash.
+
+  @param[in]  Digest  Digest bytes returned by the action.
+
+  @return  A GoogleMock action for HashAllByGuid.
+**/
+static auto
+ReturnSha256Digest (
+  IN CONST std::vector<UINT8>  &Digest
   )
 {
-  // Return ‘not found’ for DBx to exit from the first
-  // IsSignatureFoundInDatabase
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (testing::Return (EFI_NOT_FOUND));
+  return Invoke (
+           [Digest] (
+                     IN  CONST EFI_GUID  *HashType,
+                     IN  CONST VOID      *Buffer,
+                     IN  UINTN           BufferSize,
+                     OUT UINT8           *OutDigest,
+                     OUT UINTN           *DigestSize
+           ) -> EFI_STATUS {
+    EXPECT_TRUE (CompareGuid (HashType, &gEfiHashAlgorithmSha256Guid));
+    EXPECT_NE (Buffer, nullptr);
+    EXPECT_GT (BufferSize, (UINTN)0);
 
-  // Second call of IsSignatureFoundInDatabase for DB
-  // Get Size
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (BufferSize),
-                  testing::Return (EFI_BUFFER_TOO_SMALL)
-                  )
-       );
-
-  // Return hash
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)BufferSize)),
-      testing::NotNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (BufferSize),
-                  SetArgBuffer<4> (&CertListBuffer[0], BufferSize),
-                  testing::Return (EFI_SUCCESS)
-                  )
-       );
-
-  // Hash verification does't exit the loop upon the first match
-  EXPECT_CALL (RtServicesMock, gRT_GetVariable)
-    .Times (testing::AnyNumber ())
-    .WillRepeatedly (testing::Return (EFI_NOT_FOUND));
+    CopyMem (OutDigest, Digest.data (), Digest.size ());
+    *DigestSize = Digest.size ();
+    return EFI_SUCCESS;
+  }
+           );
 }
 
-EFI_STATUS
-MockInstallConfigurationTable (
-  EFI_GUID  *Guid,
-  VOID      *Table
+/**
+  Build a WIN_CERTIFICATE with Payload bytes following its fixed header.
+
+  @param[in]  CertificateType  WIN_CERT_TYPE_* value.
+  @param[in]  Payload          Certificate payload.
+
+  @return  The complete WIN_CERTIFICATE byte buffer.
+**/
+static std::vector<UINT8>
+BuildWinCertificate (
+  IN UINT16                    CertificateType,
+  IN CONST std::vector<UINT8>  &Payload
   )
 {
-  // LeakSanitizer workaround for AddImageExeInfo
-  if (Table != NULL) {
-    FreePool (Table);
+  std::vector<UINT8>  Buffer (sizeof (WIN_CERTIFICATE) + Payload.size (), 0);
+  WIN_CERTIFICATE     *Certificate;
+
+  Certificate                   = (WIN_CERTIFICATE *)Buffer.data ();
+  Certificate->dwLength         = (UINT32)Buffer.size ();
+  Certificate->wRevision        = 0x0200;
+  Certificate->wCertificateType = CertificateType;
+  CopyMem (Buffer.data () + sizeof (WIN_CERTIFICATE), Payload.data (), Payload.size ());
+
+  return Buffer;
+}
+
+/**
+  Build a minimal valid unsigned PE32+ image.
+
+  @return  A PE32+ image accepted by AuthenticodeLib and PeCoffLib.
+**/
+static std::vector<UINT8>
+BuildPe32PlusImage (
+  VOID
+  )
+{
+  std::vector<UINT8>      Image (kSizeOfImage, 0);
+  EFI_IMAGE_DOS_HEADER    *Dos;
+  EFI_IMAGE_NT_HEADERS64  *Nt;
+
+  Dos = (EFI_IMAGE_DOS_HEADER *)Image.data ();
+  Nt  = (EFI_IMAGE_NT_HEADERS64 *)(Image.data () + kPeCoffOffset);
+
+  Dos->e_magic  = EFI_IMAGE_DOS_SIGNATURE;
+  Dos->e_lfanew = kPeCoffOffset;
+
+  Nt->Signature                          = EFI_IMAGE_NT_SIGNATURE;
+  Nt->FileHeader.Machine                 = IMAGE_FILE_MACHINE_X64;
+  Nt->FileHeader.NumberOfSections        = 1;
+  Nt->FileHeader.SizeOfOptionalHeader    = sizeof (EFI_IMAGE_OPTIONAL_HEADER64);
+  Nt->OptionalHeader.Magic               = EFI_IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+  Nt->OptionalHeader.SizeOfImage         = kSizeOfImage;
+  Nt->OptionalHeader.SizeOfHeaders       = kSizeOfHeaders;
+  Nt->OptionalHeader.SectionAlignment    = 0x200;
+  Nt->OptionalHeader.NumberOfRvaAndSizes = EFI_IMAGE_NUMBER_OF_DIRECTORY_ENTRIES;
+
+  return Image;
+}
+
+/**
+  Release allocations owned by Measured and reset it to empty.
+
+  @param[in,out]  Measured  Measurement state to release.
+**/
+static void
+FreeMeasuredAuthorities (
+  IN OUT MEASURED_AUTHORITIES  &Measured
+  )
+{
+  if (Measured.List != NULL) {
+    for (UINTN Index = 0; Index < Measured.Count; Index++) {
+      if (Measured.List[Index].Data != NULL) {
+        FreePool (Measured.List[Index].Data);
+      }
+    }
+
+    FreePool (Measured.List);
   }
 
-  return EFI_SUCCESS;
+  Measured.List  = NULL;
+  Measured.Count = 0;
+  Measured.Max   = 0;
 }
 
-void
-ExpectFailureJump (
-  MockDevicePathLib             &DevicePathMock,
-  MockUefiLib                   &UefiMock,
-  MockUefiBootServicesTableLib  &BsMock
-  )
-{
-  EXPECT_CALL (DevicePathMock, ConvertDevicePathToText)
-    .WillRepeatedly (testing::Return ((CHAR16 *)NULL));
-
-  EXPECT_CALL (UefiMock, EfiGetSystemConfigurationTable)
-    .WillRepeatedly (testing::Return (EFI_SUCCESS));
-
-  EXPECT_CALL (DevicePathMock, GetDevicePathSize)
-    .WillRepeatedly (testing::Return ((UINTN)0));
-
-  EXPECT_CALL (BsMock, gBS_InstallConfigurationTable)
-    .WillRepeatedly (testing::Invoke (MockInstallConfigurationTable));
-}
-
-template <size_t N, size_t M>
-void
-ExpectForbiddenByDBxHash (
-  MockUefiRuntimeServicesTableLib  &RtServicesMock,
-  UINT8 (&CertListBuffer)[N],
-  UINTN                            BufferSize,
-  UINT8 (&HashListBuffer)[M],
-  UINTN                            HashBufferSize
-  )
-{
-  // Signature DBx check - EFI_NOT_FOUND
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (testing::Return (EFI_NOT_FOUND));
-
-  // IsAllowedByDb - DB size check
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (BufferSize),
-                  testing::Return (EFI_BUFFER_TOO_SMALL)
-                  )
-       );
-
-  // IsAllowedByDb - DB data (X509 certs entries)
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)BufferSize)),
-      testing::NotNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (BufferSize),
-                  SetArgBuffer<4> (&CertListBuffer[0], BufferSize),
-                  testing::Return (EFI_SUCCESS)
-                  )
-       );
-
-  // IsAllowedByDb DBx check root cert revoked
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (testing::Return (EFI_NOT_FOUND));
-
-  // IsSignatureFoundInDatabase prepare buffer
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (HashBufferSize),
-                  testing::Return (EFI_BUFFER_TOO_SMALL)
-                  )
-       );
-
-  // IsSignatureFoundInDatabase prohibit hash
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)HashBufferSize)),
-      testing::NotNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (HashBufferSize),
-                  SetArgBuffer<4> (&HashListBuffer[0], HashBufferSize),
-                  testing::Return (EFI_SUCCESS)
-                  )
-       );
-
-  EXPECT_CALL (RtServicesMock, gRT_GetVariable)
-    .Times (testing::AnyNumber ())
-    .WillRepeatedly (testing::Return (EFI_NOT_FOUND));
-}
-
-template <size_t N>
-void
-ExpectNoSignatureHashDBValue (
-  MockUefiRuntimeServicesTableLib  &RtServicesMock,
-  UINT8 (&HashCertListBuffer)[N],
-  UINTN                            HashBufferSize
-  )
-{
-  // Signature DBx check - EFI_NOT_FOUND
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (testing::Return (EFI_NOT_FOUND));
-
-  // IsAllowedByDb - DB size check
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-      BufferEq (
-        &gEfiImageSecurityDatabaseGuid,
-        sizeof (EFI_GUID)
-        ),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (HashBufferSize),
-                  testing::Return (EFI_BUFFER_TOO_SMALL)
-                  )
-       );
-
-  // IsAllowedByDb - DB data (hash entries, no X509 certs)
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-      BufferEq (
-        &gEfiImageSecurityDatabaseGuid,
-        sizeof (EFI_GUID)
-        ),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)HashBufferSize)),
-      testing::NotNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (HashBufferSize),
-                  SetArgBuffer<4> (&HashCertListBuffer[0], HashBufferSize),
-                  testing::Return (EFI_SUCCESS)
-                  )
-       );
-
-  // IsAllowedByDb (DBX) - NOT FOUND
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (testing::Return (EFI_NOT_FOUND));
-
-  // IsSignatureFoundInDatabase (DBX) - NOT FOUND
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (testing::Return (EFI_NOT_FOUND));
-
-  // IsSignatureFoundInDatabase (DB) - size check
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (HashBufferSize),
-                  testing::Return (EFI_BUFFER_TOO_SMALL)
-                  )
-       );
-
-  // IsSignatureFoundInDatabase (DB) - data (hash found)
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)HashBufferSize)),
-      testing::NotNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (HashBufferSize),
-                  SetArgBuffer<4> (&HashCertListBuffer[0], HashBufferSize),
-                  testing::Return (EFI_SUCCESS)
-                  )
-       );
-
-  EXPECT_CALL (RtServicesMock, gRT_GetVariable)
-    .Times (testing::AnyNumber ())
-    .WillRepeatedly (testing::Return (EFI_NOT_FOUND));
-}
-
-template <size_t N>
-void
-ExpectCertForbiddenByDbx (
-  MockUefiRuntimeServicesTableLib  &RtServicesMock,
-  UINT8 (&CertListBuffer)[N],
-  UINTN                            BufferSize
-  )
-{
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (BufferSize),
-                  testing::Return (EFI_BUFFER_TOO_SMALL)
-                  )
-       );
-
-  EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)BufferSize)),
-      testing::NotNull ()
-      )
-    )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (BufferSize),
-                  SetArgBuffer<4> (&CertListBuffer[0], BufferSize),
-                  testing::Return (EFI_SUCCESS)
-                  )
-       );
-}
-
-//////////////////////////////////////////////////////////////////////////////
-class CheckImageTypeResult : public ::testing::Test
-{
-public:
-  EFI_DEVICE_PATH_PROTOCOL File;
-
+class ValidateImageTest : public ::testing::Test {
 protected:
-  MockUefiRuntimeServicesTableLib RtServicesMock;
-  MockUefiBootServicesTableLib BsMock;
-  MockDevicePathLib DevicePathMock;
+  MockBaseCryptLib BaseCryptLibMock;
+  MockTpmMeasurementLib TpmMeasurementLibMock;
+  MockUefiLib UefiLibMock;
+  MEASURED_AUTHORITIES Measured = { NULL, 0, 0 };
+  IMAGE_VERIFICATION_INFO Info  = { };
 
-  EFI_STATUS Status;
-
-  UINT32 AuthenticationStatus;
-  VOID *FileBuffer;
-  UINTN FileSize;
-  BOOLEAN BootPolicy;
-
-  virtual void
+  void
   SetUp (
-    )
+    ) override
   {
-    AuthenticationStatus = 0;
-    FileBuffer           = NULL;
-    FileSize             = 0;
-    BootPolicy           = FALSE;
+    ASSERT_EQ (
+      ImageVerificationResultCreateImage (NULL, &mDevicePath, sizeof (mDevicePath), &Info.Image),
+      EFI_SUCCESS
+      );
+  }
+
+  void
+  TearDown (
+    ) override
+  {
+    FreeMeasuredAuthorities (Measured);
+    if (Info.Image != NULL) {
+      FreePool (Info.Image);
+    }
   }
 };
 
-TEST_F (CheckImageTypeResult, ImageTypeVerifySanity) {
-  // Sanity check
-  Status = DxeImageVerificationHandler (
-             AuthenticationStatus,
-             NULL,
-             FileBuffer,
-             FileSize,
-             BootPolicy
-             );
-  EXPECT_EQ (Status, EFI_INVALID_PARAMETER);
+TEST_F (ValidateImageTest, DatabaseLoadFailure_DeniesImage) {
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (Return (EFI_DEVICE_ERROR));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      NULL,
+      0,
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
 }
 
-TEST_F (CheckImageTypeResult, ImageTypeVerifyImageFromFv) {
-  EXPECT_CALL (BsMock, gBS_LocateDevicePath)
-    .WillRepeatedly (testing::Return (EFI_SUCCESS));
-  EXPECT_CALL (BsMock, gBS_OpenProtocol)
-    .WillRepeatedly (testing::Return (EFI_SUCCESS));
+TEST_F (ValidateImageTest, ImageHashInDbx_DeniesBeforeCertificateEvaluation) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0xA5);
+  std::vector<UINT8>  Db          = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  std::vector<UINT8>  Dbx         = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  std::vector<UINT8>  Certificate = BuildWinCertificate (
+                                      WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+                                      std::vector<UINT8>(16, 0x5A)
+                                      );
 
-  Status = DxeImageVerificationHandler (
-             AuthenticationStatus,
-             &File,
-             FileBuffer,
-             FileSize,
-             BootPolicy
-             );
-  EXPECT_EQ (Status, EFI_SUCCESS);
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (ReturnVariablePayload (Dbx));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _)).Times (0);
+  EXPECT_CALL (TpmMeasurementLibMock, TpmMeasureAndLogData (_, _, _, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificate.data (),
+      Certificate.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
+  EXPECT_EQ (Info.Status, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_REJECTED_BY_DIGEST);
+  EXPECT_TRUE (CompareGuid (&Info.DigestAlgorithm, &gEfiHashAlgorithmSha256Guid));
+  EXPECT_EQ (((EFI_IMAGE_SECURE_BOOT_VERIFICATION_RESULT *)Info.Image)->NumberOfSignatures, (UINT32)0);
 }
 
-TEST_F (CheckImageTypeResult, ImageTypeVerifyImageFromOptionRom) {
-  auto  TestFunc = [&] (EFI_STATUS ExpectedStatus) {
-                     EXPECT_CALL (BsMock, gBS_LocateDevicePath)
-                       .Times (3)
-                       .WillRepeatedly (testing::Return (EFI_NOT_FOUND));
-                     EXPECT_CALL (BsMock, gBS_OpenProtocol)
-                       .WillRepeatedly (testing::Return (EFI_NOT_FOUND));
-                     EXPECT_CALL (DevicePathMock, IsDevicePathEndType)
-                       .WillOnce (testing::Return ((BOOLEAN)FALSE));
-                     EXPECT_CALL (DevicePathMock, DevicePathType)
-                       .WillOnce (testing::Return ((UINT8)MEDIA_DEVICE_PATH));
-                     EXPECT_CALL (DevicePathMock, DevicePathSubType)
-                       .WillOnce (testing::Return ((UINT8)MEDIA_RELATIVE_OFFSET_RANGE_DP));
+TEST_F (ValidateImageTest, UnsignedImageHashInDb_AuthorizesImage) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0x3C);
+  std::vector<UINT8>  Db = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
 
-                     Status = DxeImageVerificationHandler (
-                                AuthenticationStatus,
-                                &File,
-                                FileBuffer,
-                                FileSize,
-                                BootPolicy
-                                );
-                     EXPECT_EQ (Status, ExpectedStatus);
-                   };
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
+  EXPECT_CALL (TpmMeasurementLibMock, TpmMeasureAndLogData (_, _, _, _, _, _)).Times (0);
 
-  PatchPcdSet32 (PcdOptionRomImageVerificationPolicy, ALWAYS_EXECUTE);
-  TestFunc (EFI_SUCCESS);
-  PatchPcdSet32 (PcdOptionRomImageVerificationPolicy, NEVER_EXECUTE);
-  TestFunc (EFI_ACCESS_DENIED);
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      NULL,
+      0,
+      &Measured,
+      &Info
+      ),
+    EFI_SUCCESS
+    );
+  EXPECT_EQ (Measured.Count, (UINTN)0);
+  EXPECT_EQ (Info.Status, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_AUTHORIZED_BY_DIGEST);
+  EXPECT_TRUE (CompareGuid (&Info.DigestAlgorithm, &gEfiHashAlgorithmSha256Guid));
 }
 
-TEST_F (CheckImageTypeResult, ImageTypeVerifyImageFromRemovableMedia) {
-  auto  TestFunc = [&] (EFI_STATUS ExpectedStatus) {
-                     EXPECT_CALL (BsMock, gBS_LocateDevicePath)
-                       .Times (3)
-                       .WillRepeatedly (testing::Return (EFI_NOT_FOUND));
-                     EXPECT_CALL (DevicePathMock, IsDevicePathEndType)
-                       .WillOnce (testing::Return ((BOOLEAN)FALSE));
-                     EXPECT_CALL (DevicePathMock, DevicePathType)
-                       .WillOnce (testing::Return ((UINT8)MESSAGING_DEVICE_PATH));
-                     EXPECT_CALL (DevicePathMock, DevicePathSubType)
-                       .WillOnce (testing::Return ((UINT8)MSG_MAC_ADDR_DP));
+TEST_F (ValidateImageTest, MalformedCertificateTable_DbHashAuthorizesBeforeCertificateEvaluation) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0x42);
+  std::vector<UINT8>  Db               = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  std::vector<UINT8>  CertificateTable = BuildWinCertificate (
+                                           WIN_CERT_TYPE_EFI_PKCS115,
+                                           std::vector<UINT8>(8, 0x19)
+                                           );
 
-                     Status = DxeImageVerificationHandler (
-                                AuthenticationStatus,
-                                &File,
-                                FileBuffer,
-                                FileSize,
-                                BootPolicy
-                                );
-                     EXPECT_EQ (Status, ExpectedStatus);
-                   };
+  CertificateTable.push_back (0);
 
-  PatchPcdSet32 (PcdRemovableMediaImageVerificationPolicy, ALWAYS_EXECUTE);
-  TestFunc (EFI_SUCCESS);
-  PatchPcdSet32 (PcdRemovableMediaImageVerificationPolicy, NEVER_EXECUTE);
-  TestFunc (EFI_ACCESS_DENIED);
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _)).Times (0);
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      CertificateTable.data (),
+      CertificateTable.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_SUCCESS
+    );
 }
 
-TEST_F (CheckImageTypeResult, ImageTypeVerifyImageFromFixedMedia) {
-  auto  TestFunc = [&] (EFI_STATUS ExpectedStatus) {
-                     EXPECT_CALL (BsMock, gBS_LocateDevicePath)
-                       .WillOnce (testing::Return (EFI_NOT_FOUND))
-                       .WillOnce (testing::Return (EFI_NOT_FOUND))
-                       .WillOnce (testing::Return (EFI_SUCCESS));
+TEST_F (ValidateImageTest, UnusableCertificate_DbHashAuthorizesBeforeCertificateEvaluation) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0x24);
+  std::vector<UINT8>  Db          = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  std::vector<UINT8>  Certificate = BuildWinCertificate (
+                                      WIN_CERT_TYPE_EFI_PKCS115,
+                                      std::vector<UINT8>(8, 0x9A)
+                                      );
 
-                     Status = DxeImageVerificationHandler (
-                                AuthenticationStatus,
-                                &File,
-                                FileBuffer,
-                                FileSize,
-                                BootPolicy
-                                );
-                     EXPECT_EQ (Status, ExpectedStatus);
-                   };
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _)).Times (0);
 
-  PatchPcdSet32 (PcdFixedMediaImageVerificationPolicy, ALWAYS_EXECUTE);
-  TestFunc (EFI_SUCCESS);
-  PatchPcdSet32 (PcdFixedMediaImageVerificationPolicy, NEVER_EXECUTE);
-  TestFunc (EFI_ACCESS_DENIED);
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificate.data (),
+      Certificate.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_SUCCESS
+    );
 }
 
-//////////////////////////////////////////////////////////////////////////////
-class CheckUnsignedImage : public ::testing::Test
-{
-public:
-  EFI_DEVICE_PATH_PROTOCOL File;
+TEST_F (ValidateImageTest, DbHashFailure_SignatureWithoutTrustAnchorDeniesImage) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0x81);
+  std::vector<UINT8>  Db          = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  std::vector<UINT8>  Certificate = BuildWinCertificate (
+                                      WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+                                      std::vector<UINT8>(16, 0x36)
+                                      );
 
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _))
+    .WillOnce (
+       Invoke (
+         [] (CONST UINT8 *, UINTN, EFI_GUID *HashType) -> EFI_STATUS {
+    CopyGuid (HashType, &gEfiHashAlgorithmSha256Guid);
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (Return (EFI_DEVICE_ERROR))
+    .WillOnce (ReturnSha256Digest (Digest));
+  EXPECT_CALL (TpmMeasurementLibMock, TpmMeasureAndLogData (_, _, _, _, _, _)).Times (0);
+
+  //
+  // The db hash lookup fails before signature evaluation. Signature evaluation can recompute the
+  // image hash, but this db contains no certificate trust anchor, so the signature cannot authorize.
+  //
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificate.data (),
+      Certificate.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
+}
+
+TEST_F (ValidateImageTest, UnalignedCertificateTablePassesRawSignatureToVerifier) {
+  std::vector<UINT8>  Certificate = BuildWinCertificate (
+                                      WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+                                      std::vector<UINT8>(16, 0x36)
+                                      );
+  std::vector<UINT8>  Storage (Certificate.size () + 1);
+  const UINTN         Offset = ((UINTN)Storage.data () % ALIGNOF (WIN_CERTIFICATE) == 0) ? 1 : 0;
+  CONST UINT8         *Table = Storage.data () + Offset;
+
+  ASSERT_NE ((UINTN)Table % ALIGNOF (WIN_CERTIFICATE), (UINTN)0);
+  CopyMem (Storage.data () + Offset, Certificate.data (), Certificate.size ());
+
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _))
+    .WillOnce (
+       Invoke (
+         [Table] (CONST UINT8 *Data, UINTN DataSize, EFI_GUID *) -> EFI_STATUS {
+    EXPECT_EQ (Data, Table + sizeof (WIN_CERTIFICATE));
+    EXPECT_EQ (DataSize, (UINTN)16);
+    return EFI_UNSUPPORTED;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _)).Times (0);
+  EXPECT_CALL (TpmMeasurementLibMock, TpmMeasureAndLogData (_, _, _, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Table,
+      Certificate.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
+}
+
+TEST_F (ValidateImageTest, AuthorityConstructionFailure_DiscardsRecordAndDeniesImage) {
+  std::vector<UINT8>  ImageDigest (kSha256DigestSize, 0x55);
+  std::vector<UINT8>  Db = BuildSignatureDatabase (
+                             gEfiCertX509Sha256Guid,
+                             std::vector<UINT8>(kSha256DigestSize + sizeof (EFI_TIME), 0xA7)
+                             );
+  std::vector<UINT8>  Certificate = BuildWinCertificate (
+                                      WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+                                      std::vector<UINT8>(8, 0x6B)
+                                      );
+
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _))
+    .WillOnce (
+       Invoke (
+         [] (CONST UINT8 *, UINTN, EFI_GUID *HashType) -> EFI_STATUS {
+    CopyGuid (HashType, &gEfiHashAlgorithmSha256Guid);
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (ImageDigest));
+  EXPECT_CALL (BaseCryptLibMock, GetTrustAnchorX509FromAuthData (_, _, _, _, _, _, _, _))
+    .WillOnce (
+       Invoke (
+         [] (VOID **, CONST EFI_GUID *HashType, CONST UINT8 *, UINTN HashSize, CONST UINT8 *, UINTN, UINT8 **Anchor, UINTN *AnchorSize) -> EFI_STATUS {
+    EXPECT_TRUE (CompareGuid (HashType, &gEfiHashAlgorithmSha256Guid));
+    EXPECT_EQ (HashSize, kSha256DigestSize);
+    *Anchor     = (UINT8 *)AllocateZeroPool (1);
+    *AnchorSize = MAX_UINTN;
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, AuthenticodeVerifyEx (_, _, _, _, _, _, _, _))
+    .WillOnce (Return (EFI_SUCCESS));
+  EXPECT_CALL (TpmMeasurementLibMock, TpmMeasureAndLogData (_, _, _, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificate.data (),
+      Certificate.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
+  EXPECT_EQ (Info.Image, nullptr);
+  EXPECT_EQ (Info.Status, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_REJECTED_NO_AUTHORITY);
+  EXPECT_EQ (Measured.Count, (UINTN)0);
+}
+
+TEST_F (ValidateImageTest, SignatureEvaluationFailure_AnotherSignatureCanAuthorize) {
+  std::vector<UINT8>  ImageDigest (kSha256DigestSize, 0x55);
+  std::vector<UINT8>  Db           = BuildSignatureDatabase (gEfiCertX509Guid, std::vector<UINT8>(16, 0xA7));
+  std::vector<UINT8>  Certificates = BuildWinCertificate (
+                                       WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+                                       std::vector<UINT8>(8, 0x6B)
+                                       );
+  auto  Second = BuildWinCertificate (
+                   WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+                   std::vector<UINT8>(8, 0x7C)
+                   );
+
+  Certificates.insert (Certificates.end (), Second.begin (), Second.end ());
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _))
+    .Times (2)
+    .WillRepeatedly (
+       Invoke (
+         [] (CONST UINT8 *, UINTN, EFI_GUID *HashType) -> EFI_STATUS {
+    CopyGuid (HashType, &gEfiHashAlgorithmSha256Guid);
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (Return (EFI_DEVICE_ERROR))
+    .WillOnce (ReturnSha256Digest (ImageDigest));
+  EXPECT_CALL (BaseCryptLibMock, AuthenticodeVerifyEx (_, _, _, _, _, _, _, _))
+    .WillOnce (Return (EFI_SUCCESS));
+  EXPECT_CALL (BaseCryptLibMock, X509GetTBSCert (_, _, _, _))
+    .WillOnce (Return (FALSE));
+  EXPECT_CALL (TpmMeasurementLibMock, TpmMeasureAndLogData ((UINT32)7, (UINT32)EV_EFI_VARIABLE_AUTHORITY, _, _, _, _))
+    .WillOnce (Return (EFI_SUCCESS));
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificates.data (),
+      Certificates.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_SUCCESS
+    );
+  EXPECT_EQ (Info.Image, nullptr);
+  EXPECT_EQ (Info.Status, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_AUTHORIZED_BY_AUTHORITY);
+  EXPECT_EQ (Measured.Count, (UINTN)1);
+}
+
+TEST_F (ValidateImageTest, SignatureEvaluationFailure_OptionalReportMayBeNull) {
+  auto  Certificate = BuildWinCertificate (WIN_CERT_TYPE_PKCS_SIGNED_DATA, std::vector<UINT8>(8, 0x6B));
+
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillRepeatedly (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _))
+    .WillOnce (
+       Invoke (
+         [] (CONST UINT8 *, UINTN, EFI_GUID *HashType) -> EFI_STATUS {
+    CopyGuid (HashType, &gEfiHashAlgorithmSha256Guid);
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (Return (EFI_DEVICE_ERROR));
+  EXPECT_CALL (TpmMeasurementLibMock, TpmMeasureAndLogData (_, _, _, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificate.data (),
+      Certificate.size (),
+      &Measured,
+      NULL
+      ),
+    EFI_ACCESS_DENIED
+    );
+  EXPECT_NE (Info.Image, nullptr);
+}
+
+TEST_F (ValidateImageTest, CertificateAuthority_AuthorizesAndMeasuresImage) {
+  std::vector<UINT8>  ImageDigest (kSha256DigestSize, 0x55);
+  std::vector<UINT8>  Anchor (16, 0xA7);
+  std::vector<UINT8>  Db          = BuildSignatureDatabase (gEfiCertX509Guid, Anchor);
+  std::vector<UINT8>  Certificate = BuildWinCertificate (
+                                      WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+                                      std::vector<UINT8>(16, 0x6B)
+                                      );
+
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _))
+    .WillOnce (
+       Invoke (
+         [] (CONST UINT8 *, UINTN, EFI_GUID *HashType) -> EFI_STATUS {
+    CopyGuid (HashType, &gEfiHashAlgorithmSha256Guid);
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (ImageDigest))
+    .WillOnce (ReturnSha256Digest (std::vector<UINT8> (kSha256DigestSize, 0x7D)));
+  EXPECT_CALL (BaseCryptLibMock, X509GetTBSCert (_, _, _, _))
+    .WillOnce (
+       Invoke (
+         [] (CONST UINT8 *Cert, UINTN CertSize, UINT8 **Tbs, UINTN *TbsSize) -> BOOLEAN {
+    *Tbs     = (UINT8 *)Cert;
+    *TbsSize = CertSize;
+    return TRUE;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, AuthenticodeVerifyEx (_, _, _, _, _, _, _, _))
+    .WillOnce (
+       Invoke (
+         [Anchor] (
+                   CONST UINT8 *,
+                   UINTN,
+                   CONST UINT8 *TrustedCert,
+                   UINTN TrustedCertSize,
+                   CONST UINT8 *,
+                   UINTN,
+                   UINT8 **CertChain,
+                   UINTN *CertChainSize
+         ) -> EFI_STATUS {
+    EXPECT_EQ (TrustedCertSize, Anchor.size ());
+    EXPECT_EQ (CompareMem (TrustedCert, Anchor.data (), Anchor.size ()), 0);
+    *CertChain     = NULL;
+    *CertChainSize = 0;
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (
+    TpmMeasurementLibMock,
+    TpmMeasureAndLogData ((UINT32)7, (UINT32)EV_EFI_VARIABLE_AUTHORITY, _, _, _, _)
+    )
+    .WillOnce (Return (EFI_SUCCESS));
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificate.data (),
+      Certificate.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_SUCCESS
+    );
+  ASSERT_EQ (Measured.Count, (UINTN)1);
+  EXPECT_EQ (Info.Status, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_AUTHORIZED_BY_AUTHORITY);
+  EXPECT_TRUE (IsZeroGuid (&Info.DigestAlgorithm));
+  auto  ImageRecord = (EFI_IMAGE_SECURE_BOOT_VERIFICATION_RESULT *)Info.Image;
+
+  ASSERT_EQ (ImageRecord->NumberOfSignatures, (UINT32)1);
+  auto  Signature = (EFI_SIGNATURE_VERIFICATION_RESULT *)(
+                                                          (UINT8 *)ImageRecord + ALIGN_VALUE (sizeof (*ImageRecord) + ImageRecord->NameLength + ImageRecord->DevicePathLength, 8)
+                                                          );
+
+  EXPECT_EQ (Signature->Status, (UINT32)EFI_SIGNATURE_VERIFICATION_CERTIFICATE_AUTHORITY);
+  EXPECT_TRUE (CompareGuid (&Signature->ThumbprintAlgorithm, &gEfiHashAlgorithmSha256Guid));
+  ASSERT_EQ (Signature->ThumbprintSize, kSha256DigestSize);
+  EXPECT_EQ (((UINT8 *)(Signature + 1))[0], 0x7D);
+  ASSERT_NE (Measured.List, nullptr);
+  ASSERT_NE (Measured.List[0].Data, nullptr);
+  ASSERT_EQ (Measured.List[0].Size, sizeof (EFI_GUID) + Anchor.size ());
+  EXPECT_EQ (
+    CompareMem (
+      ((EFI_SIGNATURE_DATA *)Measured.List[0].Data)->SignatureData,
+      Anchor.data (),
+      Anchor.size ()
+      ),
+    0
+    );
+}
+
+TEST_F (ValidateImageTest, NoDbAuthorization_DeniesImage) {
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      NULL,
+      0,
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
+  EXPECT_EQ (Info.Status, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_REJECTED_NO_AUTHORITY);
+  EXPECT_TRUE (IsZeroGuid (&Info.DigestAlgorithm));
+}
+
+TEST_F (ValidateImageTest, EvaluatedSignatures_RecordOriginalIndicesAndStatuses) {
+  auto                First        = BuildWinCertificate (WIN_CERT_TYPE_EFI_PKCS115, std::vector<UINT8> (8, 0x11));
+  auto                Second       = BuildWinCertificate (WIN_CERT_TYPE_PKCS_SIGNED_DATA, std::vector<UINT8> (8, 0x22));
+  auto                Third        = BuildWinCertificate (WIN_CERT_TYPE_PKCS_SIGNED_DATA, std::vector<UINT8> (8, 0x33));
+  std::vector<UINT8>  Certificates = First;
+
+  Certificates.insert (Certificates.end (), Second.begin (), Second.end ());
+  Certificates.insert (Certificates.end (), Third.begin (), Third.end ());
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillRepeatedly (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _))
+    .WillOnce (Return (EFI_UNSUPPORTED))
+    .WillOnce (
+       Invoke (
+         [] (CONST UINT8 *, UINTN, EFI_GUID *Algorithm) -> EFI_STATUS {
+    CopyGuid (Algorithm, &gEfiHashAlgorithmSha256Guid);
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (std::vector<UINT8> (kSha256DigestSize, 0x44)));
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificates.data (),
+      Certificates.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
+  auto  Image = (EFI_IMAGE_SECURE_BOOT_VERIFICATION_RESULT *)Info.Image;
+
+  ASSERT_EQ (Image->NumberOfSignatures, (UINT32)3);
+  auto  Signature = (EFI_SIGNATURE_VERIFICATION_RESULT *)(
+                                                          (UINT8 *)Image + ALIGN_VALUE (sizeof (*Image) + Image->NameLength + Image->DevicePathLength, 8)
+                                                          );
+
+  for (UINT32 Index = 0; Index < 3; Index++) {
+    EXPECT_EQ (Signature->SignatureIndex, Index);
+    EXPECT_EQ (
+      Signature->Status,
+      (UINT32)((Index < 2) ? EFI_SIGNATURE_VERIFICATION_MALFORMED : EFI_SIGNATURE_VERIFICATION_REJECTED_NO_AUTHORITY)
+      );
+    EXPECT_EQ (Signature->ThumbprintSize, (UINT32)0);
+    EXPECT_TRUE (IsZeroGuid (&Signature->ThumbprintAlgorithm));
+    Signature = (EFI_SIGNATURE_VERIFICATION_RESULT *)((UINT8 *)Signature + Signature->Length);
+  }
+}
+
+TEST_F (ValidateImageTest, MalformedCertificateTail_RecordsMalformedSignature) {
+  std::vector<UINT8>  Certificates (1, 0);
+
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillRepeatedly (Return (EFI_NOT_FOUND));
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificates.data (),
+      Certificates.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
+  auto  Image = (EFI_IMAGE_SECURE_BOOT_VERIFICATION_RESULT *)Info.Image;
+
+  ASSERT_EQ (Image->NumberOfSignatures, (UINT32)1);
+  auto  Signature = (EFI_SIGNATURE_VERIFICATION_RESULT *)(
+                                                          (UINT8 *)Image + ALIGN_VALUE (sizeof (*Image) + Image->NameLength + Image->DevicePathLength, 8)
+                                                          );
+
+  EXPECT_EQ (Signature->SignatureIndex, (UINT32)0);
+  EXPECT_EQ (Signature->Status, (UINT32)EFI_SIGNATURE_VERIFICATION_MALFORMED);
+}
+
+TEST_F (ValidateImageTest, SignatureReportingFailure_DiscardsIncompleteRecord) {
+  auto  Certificate = BuildWinCertificate (WIN_CERT_TYPE_EFI_PKCS115, std::vector<UINT8> (8, 0x11));
+
+  ((EFI_IMAGE_SECURE_BOOT_VERIFICATION_RESULT *)Info.Image)->Length = MAX_UINT32;
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillRepeatedly (Return (EFI_NOT_FOUND));
+
+  EXPECT_EQ (
+    ValidateImage (
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      Certificate.data (),
+      Certificate.size (),
+      &Measured,
+      &Info
+      ),
+    EFI_ACCESS_DENIED
+    );
+  EXPECT_EQ (Info.Image, nullptr);
+  EXPECT_EQ (Info.Status, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_REJECTED_NO_AUTHORITY);
+}
+
+TEST_F (ValidateImageTest, MalformedDbx_DoesNotClaimDigestMatch) {
+  std::vector<UINT8>  Dbx (1, 0);
+
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND))
+    .WillOnce (ReturnVariablePayload (Dbx));
+
+  EXPECT_EQ (
+    ValidateImage (mAuthenticodeImage, sizeof (mAuthenticodeImage), NULL, 0, &Measured, &Info),
+    EFI_ACCESS_DENIED
+    );
+  EXPECT_EQ (Info.Status, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_REJECTED_NO_AUTHORITY);
+  EXPECT_TRUE (IsZeroGuid (&Info.DigestAlgorithm));
+}
+
+class DxeImageVerificationHandlerTest : public ::testing::Test {
 protected:
-  MockUefiRuntimeServicesTableLib RtServicesMock;
-  MockUefiBootServicesTableLib BsMock;
-  MockDevicePathLib DevicePathMock;
-  MockUefiLib UefiMock;
+  MockBaseCryptLib BaseCryptLibMock;
+  MockSecureBootVariableLib SecureBootVariableLibMock;
+  MockUefiBootServicesTableLib UefiBootServicesTableLibMock;
+  MockUefiLib UefiLibMock;
+  MockDevicePathLib DevicePathLibMock;
+  EFI_IMAGE_SECURE_BOOT_VERIFICATION_RESULT_TABLE *Table = NULL;
 
-  EFI_STATUS Status;
-
-  UINT32 AuthenticationStatus;
-  VOID *FileBuffer;
-  UINTN FileSize;
-  BOOLEAN BootPolicy;
-
-  virtual void
+  void
   SetUp (
+    ) override
+  {
+    ON_CALL (DevicePathLibMock, IsDevicePathEnd (_))
+      .WillByDefault (Return (TRUE));
+    ON_CALL (DevicePathLibMock, GetDevicePathSize (_))
+      .WillByDefault (Return (sizeof (mDevicePath)));
+    ON_CALL (UefiLibMock, EfiGetSystemConfigurationTable (_, _))
+      .WillByDefault (
+         Invoke (
+           [this] (EFI_GUID *Guid, VOID **Out) -> EFI_STATUS {
+      EXPECT_TRUE (CompareGuid (Guid, &gEfiImageSecureBootVerificationResultTableGuid));
+      *Out = Table;
+      return (Table == NULL) ? EFI_NOT_FOUND : EFI_SUCCESS;
+    }
+           )
+         );
+    ON_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _))
+      .WillByDefault (
+         Invoke (
+           [this] (EFI_GUID *Guid, VOID *NewTable) -> EFI_STATUS {
+      EXPECT_TRUE (CompareGuid (Guid, &gEfiImageSecureBootVerificationResultTableGuid));
+      Table = (EFI_IMAGE_SECURE_BOOT_VERIFICATION_RESULT_TABLE *)NewTable;
+      return EFI_SUCCESS;
+    }
+           )
+         );
+  }
+
+  void
+  TearDown (
+    ) override
+  {
+    if (Table != NULL) {
+      FreePool (Table);
+    }
+
+    FreeMeasuredAuthorities (*GetMeasuredAuthorities ());
+  }
+
+  void
+  ExpectNoPathLookups (
     )
   {
-    AuthenticationStatus = 0;
-    FileBuffer           = NULL;
-    FileSize             = 0;
-    BootPolicy           = FALSE;
+    EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _)).Times (0);
+    EXPECT_CALL (UefiBootServicesTableLibMock, gBS_OpenProtocol (_, _, _, _, _, _)).Times (0);
+    EXPECT_CALL (DevicePathLibMock, ConvertDevicePathToText (_, _, _)).Times (0);
+    EXPECT_CALL (DevicePathLibMock, GetDevicePathSize (_)).Times (0);
+  }
+
+  void
+  ExpectUnknownPathRecord (
+    UINT32          Status,
+    UINT32          SignatureCount,
+    CONST EFI_GUID  *DigestAlgorithm
+    )
+  {
+    IMAGE_VERIFICATION_RESULT_ITERATOR  Iter;
+
+    ASSERT_NE (Table, nullptr);
+    EXPECT_EQ (Table->NumberOfImages, (UINT32)1);
+    ASSERT_TRUE (ImageVerificationResultIteratorInit (&Iter, Table));
+    auto  Result = ImageVerificationResultIteratorNextImage (&Iter);
+
+    ASSERT_NE (Result, nullptr);
+    EXPECT_EQ (Result->ImageStatus, Status);
+    EXPECT_EQ (Result->NumberOfSignatures, SignatureCount);
+    EXPECT_EQ (Result->NameLength, (UINT32)0);
+    ASSERT_EQ (Result->DevicePathLength, sizeof (mDevicePath));
+    EXPECT_EQ (CompareMem (Result + 1, &mDevicePath, sizeof (mDevicePath)), 0);
+    if (DigestAlgorithm == NULL) {
+      EXPECT_TRUE (IsZeroGuid (&Result->ImageDigestAlgorithm));
+    } else {
+      EXPECT_TRUE (CompareGuid (&Result->ImageDigestAlgorithm, DigestAlgorithm));
+    }
+
+    EXPECT_EQ (ImageVerificationResultIteratorNextImage (&Iter), nullptr);
   }
 };
 
-TEST_F (CheckUnsignedImage, HashNormalFlow) {
-  constexpr UINTN  Hash512Size = sizeof (images::UnsignedCOFFSha512);
-  constexpr UINTN  Hash384Size = sizeof (images::UnsignedCOFFSha384);
-  constexpr UINTN  Hash256Size = sizeof (images::UnsignedCOFFSha256);
-  constexpr UINTN  Hash1Size   = sizeof (images::UnsignedCOFFSha1);
+TEST_F (DxeImageVerificationHandlerTest, NullFileAndBuffer_ReturnsInvalidParameter) {
+  ExpectNoPathLookups ();
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).Times (0);
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _)).Times (0);
 
-  constexpr UINTN  Hash512BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash512Size;
-  constexpr UINTN  Hash384BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash384Size;
-  constexpr UINTN  Hash256BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash256Size;
-  constexpr UINTN  Hash1BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + Hash1Size;
-
-  UINT8  Hash512CertListBuffer[Hash512BufferSize] = { 0 };
-  UINT8  Hash384CertListBuffer[Hash384BufferSize] = { 0 };
-  UINT8  Hash256CertListBuffer[Hash256BufferSize] = { 0 };
-  UINT8  Hash1CertListBuffer[Hash1BufferSize]     = { 0 };
-
-  PrepareCertList (
-    Hash512Size,
-    Hash512BufferSize,
-    &gEfiCertSha512Guid,
-    &images::UnsignedCOFFSha512[0],
-    (EFI_SIGNATURE_LIST *)&Hash512CertListBuffer
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, NULL, NULL, 0, FALSE),
+    EFI_INVALID_PARAMETER
     );
-
-  {
-    // Do not delete this. Otherwise, GetVariable from ExpectHashDBValue will
-    // match all calls.
-    testing::InSequence  s;
-
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-    ExpectHashDBValue<Hash512BufferSize> (
-      RtServicesMock,
-      Hash512CertListBuffer,
-      Hash512BufferSize
-      );
-
-    FileBuffer = (VOID *)&images::UnsignedCOFF;
-    FileSize   = sizeof (images::UnsignedCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_SUCCESS);
-  }
-
-  PrepareCertList (
-    Hash384Size,
-    Hash384BufferSize,
-    &gEfiCertSha384Guid,
-    &images::UnsignedCOFFSha384[0],
-    (EFI_SIGNATURE_LIST *)&Hash384CertListBuffer
-    );
-
-  {
-    // Do not delete this. Otherwise, GetVariable from ExpectHashDBValue will
-    // match all calls.
-    testing::InSequence  s;
-
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-    // Skip SHA512 check
-    ExpectHashCheckSkip (RtServicesMock, 1);
-
-    // SHA384 check
-    ExpectHashDBValue<Hash384BufferSize> (
-      RtServicesMock,
-      Hash384CertListBuffer,
-      Hash384BufferSize
-      );
-
-    FileBuffer = (VOID *)&images::UnsignedCOFF;
-    FileSize   = sizeof (images::UnsignedCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_SUCCESS);
-  }
-
-  PrepareCertList (
-    Hash256Size,
-    Hash256BufferSize,
-    &gEfiCertSha256Guid,
-    &images::UnsignedCOFFSha256[0],
-    (EFI_SIGNATURE_LIST *)&Hash256CertListBuffer
-    );
-
-  {
-    // Do not delete this. Otherwise, GetVariable from ExpectHashDBValue will
-    // match all calls.
-    testing::InSequence  s;
-
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-    // Skip SHA512, SHA384 check
-    ExpectHashCheckSkip (RtServicesMock, 2);
-
-    // SHA256 check
-    ExpectHashDBValue<Hash256BufferSize> (
-      RtServicesMock,
-      Hash256CertListBuffer,
-      Hash256BufferSize
-      );
-
-    FileBuffer = (VOID *)&images::UnsignedCOFF;
-    FileSize   = sizeof (images::UnsignedCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_SUCCESS);
-  }
-
-  PrepareCertList (
-    Hash1Size,
-    Hash1BufferSize,
-    &gEfiCertSha1Guid,
-    &images::UnsignedCOFFSha1[0],
-    (EFI_SIGNATURE_LIST *)&Hash1CertListBuffer
-    );
-
-  {
-    // Do not delete this. Otherwise, GetVariable from ExpectHashDBValue will
-    // match all calls.
-    testing::InSequence  s;
-
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-    // Skip SHA512, SHA384, SHA256 check
-    ExpectHashCheckSkip (RtServicesMock, 3);
-
-    ExpectHashDBValue<Hash1BufferSize> (
-      RtServicesMock,
-      Hash1CertListBuffer,
-      Hash1BufferSize
-      );
-
-    // Last check. No need to loop.
-    FileBuffer = (VOID *)&images::UnsignedCOFF;
-    FileSize   = sizeof (images::UnsignedCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_SUCCESS);
-  }
 }
 
-TEST_F (CheckUnsignedImage, HashNoDBRecods) {
-  // Do not delete this. Otherwise, GetVariable from ExpectHashDBValue will
-  // match all calls.
-  testing::InSequence  s;
+TEST_F (DxeImageVerificationHandlerTest, NullFile_SecureBootDisabled_BypassesVerification) {
+  std::vector<UINT8>  Image = BuildPe32PlusImage ();
 
-  ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
+  ExpectNoPathLookups ();
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).WillOnce (Return (FALSE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _)).Times (0);
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _)).Times (0);
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _)).Times (0);
 
-  // Skip SHA512, SHA384, SHA256, SHA1 check
-  ExpectHashCheckSkip (RtServicesMock, 4);
-
-  ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-  // Last check. No need to loop.
-  FileBuffer = (VOID *)&images::UnsignedCOFF;
-  FileSize   = sizeof (images::UnsignedCOFF);
-  Status     = DxeImageVerificationHandler (
-                 AuthenticationStatus,
-                 &File,
-                 FileBuffer,
-                 FileSize,
-                 BootPolicy
-                 );
-  EXPECT_EQ (Status, EFI_ACCESS_DENIED);
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, NULL, Image.data (), Image.size (), FALSE),
+    EFI_SUCCESS
+    );
+  EXPECT_EQ (Table, nullptr);
 }
 
-TEST_F (CheckUnsignedImage, HashFoundDBx) {
-  constexpr UINTN  Size       = sizeof (images::UnsignedCOFFSha512);
-  constexpr UINTN  BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + Size;
+TEST_F (DxeImageVerificationHandlerTest, NullFile_UnenrolledImage_IsDeniedAndReported) {
+  std::vector<UINT8>  Image = BuildPe32PlusImage ();
 
-  UINT8  CertListBuffer[BufferSize] = { 0 };
+  ExpectNoPathLookups ();
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .Times (2)
+    .WillRepeatedly (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _)).Times (0);
 
-  PrepareCertList (
-    Size,
-    BufferSize,
-    &gEfiCertSha512Guid,
-    &images::UnsignedCOFFSha512[0],
-    (EFI_SIGNATURE_LIST *)&CertListBuffer
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, NULL, Image.data (), Image.size (), FALSE),
+    EFI_ACCESS_DENIED
     );
+  ExpectUnknownPathRecord (EFI_IMAGE_VERIFICATION_STATUS_REJECTED_NO_AUTHORITY, 0, NULL);
+}
 
-  // Do not delete this. Otherwise, GetVariable from ExpectHashDBValue will
-  // match all calls.
-  testing::InSequence  s;
+TEST_F (DxeImageVerificationHandlerTest, NullFile_AllowedDigest_AuthorizesAndReportsImage) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0xC3);
+  std::vector<UINT8>  Db    = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  std::vector<UINT8>  Image = BuildPe32PlusImage ();
 
-  ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
+  ExpectNoPathLookups ();
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
 
-  // DBx routines
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, NULL, Image.data (), Image.size (), FALSE),
+    EFI_SUCCESS
+    );
+  ExpectUnknownPathRecord (EFI_IMAGE_VERIFICATION_STATUS_AUTHORIZED_BY_DIGEST, 0, &gEfiHashAlgorithmSha256Guid);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, NullFile_RevokedDigest_DeniesEvenWhenAllowed) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0xC3);
+  std::vector<UINT8>  Db    = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  std::vector<UINT8>  Image = BuildPe32PlusImage ();
+
+  ExpectNoPathLookups ();
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (ReturnVariablePayload (Db));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, NULL, Image.data (), Image.size (), FALSE),
+    EFI_ACCESS_DENIED
+    );
+  ExpectUnknownPathRecord (EFI_IMAGE_VERIFICATION_STATUS_REJECTED_BY_DIGEST, 0, &gEfiHashAlgorithmSha256Guid);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, NullFile_AllowedCertificate_AuthorizesAndReportsSignature) {
+  MockTpmMeasurementLib  TpmMeasurementLibMock;
+  std::vector<UINT8>     ImageDigest (kSha256DigestSize, 0x55);
+  std::vector<UINT8>     Anchor (16, 0xAB);
+  std::vector<UINT8>     Db          = BuildSignatureDatabase (gEfiCertX509Guid, Anchor);
+  std::vector<UINT8>     Certificate = BuildWinCertificate (
+                                         WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+                                         std::vector<UINT8>(8, 0x6B)
+                                         );
+  std::vector<UINT8>  Image = BuildPe32PlusImage ();
+
+  Image.insert (Image.end (), Certificate.begin (), Certificate.end ());
+  auto  Nt = (EFI_IMAGE_NT_HEADERS64 *)(Image.data () + kPeCoffOffset);
+
+  Nt->OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = kSizeOfImage;
+  Nt->OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_SECURITY].Size           = (UINT32)Certificate.size ();
+
+  ExpectNoPathLookups ();
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, GetAuthenticodeHashAlgorithm (_, _, _))
+    .WillOnce (
+       Invoke (
+         [] (CONST UINT8 *, UINTN, EFI_GUID *HashType) -> EFI_STATUS {
+    CopyGuid (HashType, &gEfiHashAlgorithmSha256Guid);
+    return EFI_SUCCESS;
+  }
+         )
+       );
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (ImageDigest))
+    .WillOnce (ReturnSha256Digest (std::vector<UINT8>(kSha256DigestSize, 0x7D)));
+  EXPECT_CALL (BaseCryptLibMock, AuthenticodeVerifyEx (_, _, _, _, _, _, _, _))
+    .WillOnce (Return (EFI_SUCCESS));
+  EXPECT_CALL (BaseCryptLibMock, X509GetTBSCert (_, _, _, _))
+    .WillOnce (
+       Invoke (
+         [] (CONST UINT8 *Cert, UINTN CertSize, UINT8 **Tbs, UINTN *TbsSize) -> BOOLEAN {
+    *Tbs     = (UINT8 *)Cert;
+    *TbsSize = CertSize;
+    return TRUE;
+  }
+         )
+       );
+  EXPECT_CALL (TpmMeasurementLibMock, TpmMeasureAndLogData ((UINT32)7, (UINT32)EV_EFI_VARIABLE_AUTHORITY, _, _, _, _))
+    .WillOnce (Return (EFI_SUCCESS));
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, NULL, Image.data (), Image.size (), FALSE),
+    EFI_SUCCESS
+    );
+  ExpectUnknownPathRecord (EFI_IMAGE_VERIFICATION_STATUS_AUTHORIZED_BY_AUTHORITY, 1, NULL);
+
+  IMAGE_VERIFICATION_RESULT_ITERATOR  Iter;
+
+  ASSERT_TRUE (ImageVerificationResultIteratorInit (&Iter, Table));
+  ASSERT_NE (ImageVerificationResultIteratorNextImage (&Iter), nullptr);
+  auto  Signature = ImageVerificationResultIteratorNextSignature (&Iter);
+
+  ASSERT_NE (Signature, nullptr);
+  EXPECT_EQ (Signature->Status, (UINT32)EFI_SIGNATURE_VERIFICATION_CERTIFICATE_AUTHORITY);
+  EXPECT_TRUE (CompareGuid (&Signature->ThumbprintAlgorithm, &gEfiHashAlgorithmSha256Guid));
+  ASSERT_EQ (Signature->ThumbprintSize, kSha256DigestSize);
+  EXPECT_EQ (((CONST UINT8 *)(Signature + 1))[0], 0x7D);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, NullFile_MalformedImage_IsDeniedAndReported) {
+  ExpectNoPathLookups ();
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, NULL, mAuthenticodeImage, sizeof (mAuthenticodeImage), FALSE),
+    EFI_ACCESS_DENIED
+    );
+  ExpectUnknownPathRecord (EFI_IMAGE_VERIFICATION_STATUS_REJECTED_MALFORMED, 0, NULL);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, NullFile_EmptyBuffer_IsDeniedAndReported) {
+  ExpectNoPathLookups ();
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, NULL, mAuthenticodeImage, 0, FALSE),
+    EFI_ACCESS_DENIED
+    );
+  ExpectUnknownPathRecord (EFI_IMAGE_VERIFICATION_STATUS_REJECTED_MALFORMED, 0, NULL);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, FirmwareVolumeImage_BypassesVerification) {
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _)).Times (0);
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillOnce (Return (EFI_SUCCESS));
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_OpenProtocol (_, _, _, _, _, _))
+    .WillOnce (Return (EFI_SUCCESS));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ()).Times (0);
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (
+      0,
+      &mDevicePath,
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      FALSE
+      ),
+    EFI_SUCCESS
+    );
+}
+
+TEST_F (DxeImageVerificationHandlerTest, SecureBootDisabled_BypassesVerification) {
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _)).Times (0);
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillOnce (Return (FALSE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (
+      0,
+      &mDevicePath,
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      FALSE
+      ),
+    EFI_SUCCESS
+    );
+}
+
+TEST_F (DxeImageVerificationHandlerTest, MalformedImage_FailsClosed) {
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _)).Times (0);
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (
+      0,
+      &mDevicePath,
+      mAuthenticodeImage,
+      sizeof (mAuthenticodeImage),
+      FALSE
+      ),
+    EFI_ACCESS_DENIED
+    );
+  ASSERT_NE (Table, nullptr);
+  IMAGE_VERIFICATION_RESULT_ITERATOR  Iter;
+
+  ASSERT_TRUE (ImageVerificationResultIteratorInit (&Iter, Table));
+  auto  Result = ImageVerificationResultIteratorNextImage (&Iter);
+
+  ASSERT_NE (Result, nullptr);
+  EXPECT_EQ (Result->ImageStatus, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_REJECTED_MALFORMED);
+  EXPECT_TRUE (IsZeroGuid (&Result->ImageDigestAlgorithm));
+  EXPECT_EQ (Result->NumberOfSignatures, (UINT32)0);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, ValidUnsignedImageHashInDb_AuthorizesImage) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0xC3);
+  std::vector<UINT8>  Db    = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  std::vector<UINT8>  Image = BuildPe32PlusImage ();
+
+  EXPECT_CALL (DevicePathLibMock, ConvertDevicePathToText (&mDevicePath, FALSE, TRUE))
+    .WillOnce (Return (nullptr));
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (
+      0,
+      &mDevicePath,
+      Image.data (),
+      Image.size (),
+      FALSE
+      ),
+    EFI_SUCCESS
+    );
+  ASSERT_NE (Table, nullptr);
+  IMAGE_VERIFICATION_RESULT_ITERATOR  Iter;
+
+  ASSERT_TRUE (ImageVerificationResultIteratorInit (&Iter, Table));
+  auto  Result = ImageVerificationResultIteratorNextImage (&Iter);
+
+  ASSERT_NE (Result, nullptr);
+  EXPECT_EQ (Result->ImageStatus, (UINT32)EFI_IMAGE_VERIFICATION_STATUS_AUTHORIZED_BY_DIGEST);
+  EXPECT_TRUE (CompareGuid (&Result->ImageDigestAlgorithm, &gEfiHashAlgorithmSha256Guid));
+  EXPECT_EQ (Result->NameLength, (UINT32)0);
+  EXPECT_EQ (Result->DevicePathLength, sizeof (mDevicePath));
+  EXPECT_EQ (CompareMem (Result + 1, &mDevicePath, sizeof (mDevicePath)), 0);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, RepeatedVerification_AppendsToExistingTable) {
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillRepeatedly (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillRepeatedly (Return (TRUE));
+
+  for (UINTN Index = 0; Index < 2; Index++) {
+    EXPECT_EQ (
+      DxeImageVerificationHandler (0, &mDevicePath, mAuthenticodeImage, sizeof (mAuthenticodeImage), FALSE),
+      EFI_ACCESS_DENIED
+      );
+  }
+
+  ASSERT_NE (Table, nullptr);
+  EXPECT_EQ (Table->NumberOfImages, (UINT32)2);
+  IMAGE_VERIFICATION_RESULT_ITERATOR  Iter;
+
+  ASSERT_TRUE (ImageVerificationResultIteratorInit (&Iter, Table));
+  EXPECT_NE (ImageVerificationResultIteratorNextImage (&Iter), nullptr);
+  EXPECT_NE (ImageVerificationResultIteratorNextImage (&Iter), nullptr);
+  EXPECT_EQ (ImageVerificationResultIteratorNextImage (&Iter), nullptr);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, PublishFailure_PreservesExistingTableAndDecision) {
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillRepeatedly (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillRepeatedly (Return (TRUE));
+
+  ASSERT_EQ (
+    DxeImageVerificationHandler (0, &mDevicePath, mAuthenticodeImage, sizeof (mAuthenticodeImage), FALSE),
+    EFI_ACCESS_DENIED
+    );
+  auto  OldTable = Table;
+
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _))
+    .WillOnce (Return (EFI_OUT_OF_RESOURCES));
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, &mDevicePath, mAuthenticodeImage, sizeof (mAuthenticodeImage), FALSE),
+    EFI_ACCESS_DENIED
+    );
+  EXPECT_EQ (Table, OldTable);
+  EXPECT_EQ (Table->NumberOfImages, (UINT32)1);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, PublishFailure_DoesNotRejectAuthorizedImage) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0xA1);
+  auto                Db    = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  auto                Image = BuildPe32PlusImage ();
+
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _))
+    .WillOnce (Return (EFI_OUT_OF_RESOURCES));
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, &mDevicePath, Image.data (), Image.size (), FALSE),
+    EFI_SUCCESS
+    );
+  EXPECT_EQ (Table, nullptr);
+}
+
+TEST_F (DxeImageVerificationHandlerTest, MissingImageRecord_DoesNotRejectAuthorizedImage) {
+  std::vector<UINT8>  Digest (kSha256DigestSize, 0xA1);
+  auto                Db    = BuildSignatureDatabase (gEfiCertSha256Guid, Digest);
+  auto                Image = BuildPe32PlusImage ();
+
+  EXPECT_CALL (DevicePathLibMock, GetDevicePathSize (_))
+    .WillOnce (Return ((UINTN)0));
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiLibMock, GetVariable2 (_, _, _, _))
+    .WillOnce (ReturnVariablePayload (Db))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (BaseCryptLibMock, HashAllByGuid (_, _, _, _, _))
+    .WillOnce (ReturnSha256Digest (Digest));
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _)).Times (0);
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, &mDevicePath, Image.data (), Image.size (), FALSE),
+    EFI_SUCCESS
+    );
+}
+
+TEST_F (DxeImageVerificationHandlerTest, TextualDevicePathName_IsCopiedIntoRecord) {
+  CONST CHAR16  Name[]        = { 'P', 'c', 'i', '(', '0', ')', '/', 't', 'e', 's', 't', '.', 'e', 'f', 'i', 0 };
+  auto          ConvertedName = (CHAR16 *)AllocateCopyPool (sizeof (Name), Name);
+
+  ASSERT_NE (ConvertedName, nullptr);
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillOnce (Return (TRUE));
+  EXPECT_CALL (DevicePathLibMock, ConvertDevicePathToText (&mDevicePath, FALSE, TRUE))
+    .WillOnce (Return (ConvertedName));
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, &mDevicePath, mAuthenticodeImage, sizeof (mAuthenticodeImage), FALSE),
+    EFI_ACCESS_DENIED
+    );
+  ASSERT_NE (Table, nullptr);
+  IMAGE_VERIFICATION_RESULT_ITERATOR  Iter;
+
+  ASSERT_TRUE (ImageVerificationResultIteratorInit (&Iter, Table));
+  auto  Result = ImageVerificationResultIteratorNextImage (&Iter);
+
+  ASSERT_NE (Result, nullptr);
+  ASSERT_EQ (Result->NameLength, sizeof (Name));
+  EXPECT_EQ (CompareMem (Result + 1, Name, sizeof (Name)), 0);
+  EXPECT_EQ (
+    CompareMem ((UINT8 *)(Result + 1) + Result->NameLength, &mDevicePath, sizeof (mDevicePath)),
+    0
+    );
+}
+
+TEST_F (DxeImageVerificationHandlerTest, InvalidExistingTable_IsPreserved) {
+  Table = (EFI_IMAGE_SECURE_BOOT_VERIFICATION_RESULT_TABLE *)AllocateZeroPool (sizeof (*Table));
+  ASSERT_NE (Table, nullptr);
+  auto  OldTable = Table;
+
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_LocateDevicePath (_, _, _))
+    .WillOnce (Return (EFI_NOT_FOUND));
+  EXPECT_CALL (SecureBootVariableLibMock, IsSecureBootEnabled ())
+    .WillOnce (Return (TRUE));
+  EXPECT_CALL (UefiBootServicesTableLibMock, gBS_InstallConfigurationTable (_, _)).Times (0);
+
+  EXPECT_EQ (
+    DxeImageVerificationHandler (0, &mDevicePath, mAuthenticodeImage, sizeof (mAuthenticodeImage), FALSE),
+    EFI_ACCESS_DENIED
+    );
+  EXPECT_EQ (Table, OldTable);
+}
+
+TEST (DxeImageVerificationLibConstructorTest, RegistersSecurity2HandlerAndReturnsStatus) {
+  MockSecurityManagementLib              SecurityManagementLibMock;
+  MockBaseCryptLib                       BaseCryptLibMock;
+  SECURITY2_FILE_AUTHENTICATION_HANDLER  RegisteredHandler;
+
+  RegisteredHandler = NULL;
+  EXPECT_CALL (BaseCryptLibMock, GetCryptoOpCapability (_, _, _)).Times (0);
   EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)0)),
-      testing::IsNull ()
+    SecurityManagementLibMock,
+    RegisterSecurity2Handler (
+      _,
+      (UINT32)(EFI_AUTH_OPERATION_VERIFY_IMAGE | EFI_AUTH_OPERATION_IMAGE_REQUIRED)
       )
     )
     .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (BufferSize),
-                  testing::Return (EFI_BUFFER_TOO_SMALL)
-                  )
+       Invoke (
+         [&RegisteredHandler] (
+                               SECURITY2_FILE_AUTHENTICATION_HANDLER Handler,
+                               UINT32 AuthenticationOperation
+         ) -> EFI_STATUS {
+    (VOID)AuthenticationOperation;
+    RegisteredHandler = Handler;
+    return EFI_DEVICE_ERROR;
+  }
+         )
        );
 
-  // Return hash
+  EXPECT_EQ (DxeImageVerificationLibConstructor (NULL, NULL), EFI_DEVICE_ERROR);
+  EXPECT_TRUE (RegisteredHandler == DxeImageVerificationHandler);
+}
+
+TEST (DxeImageVerificationLibConstructorTest, SuccessfulRegistrationReportsCapabilities) {
+  MockSecurityManagementLib  SecurityManagementLibMock;
+  MockBaseCryptLib           BaseCryptLibMock;
+
   EXPECT_CALL (
-    RtServicesMock,
-    gRT_GetVariable (
-      Char16StrEq (EFI_IMAGE_SECURITY_DATABASE1),
-      BufferEq (&gEfiImageSecurityDatabaseGuid, sizeof (EFI_GUID)),
-      testing::IsNull (),
-      testing::Pointee (testing::Eq ((UINTN)BufferSize)),
-      testing::NotNull ()
+    SecurityManagementLibMock,
+    RegisterSecurity2Handler (
+      _,
+      (UINT32)(EFI_AUTH_OPERATION_VERIFY_IMAGE | EFI_AUTH_OPERATION_IMAGE_REQUIRED)
       )
     )
-    .WillOnce (
-       testing::DoAll (
-                  testing::SetArgPointee<3> (BufferSize),
-                  SetArgBuffer<4> (&CertListBuffer[0], BufferSize),
-                  testing::Return (EFI_SUCCESS)
-                  )
-       );
-
-  ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-  // Last check. No need to loop.
-  FileBuffer = (VOID *)&images::UnsignedCOFF;
-  FileSize   = sizeof (images::UnsignedCOFF);
-  Status     = DxeImageVerificationHandler (
-                 AuthenticationStatus,
-                 &File,
-                 FileBuffer,
-                 FileSize,
-                 BootPolicy
-                 );
-  EXPECT_EQ (Status, EFI_ACCESS_DENIED);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-class CheckSignedImage : public ::testing::Test
-{
-public:
-  EFI_DEVICE_PATH_PROTOCOL File;
-
-protected:
-  MockUefiRuntimeServicesTableLib RtServicesMock;
-  MockUefiBootServicesTableLib BsMock;
-  MockDevicePathLib DevicePathMock;
-  MockUefiLib UefiMock;
-
-  EFI_STATUS Status;
-
-  UINT32 AuthenticationStatus;
-  VOID *FileBuffer;
-  UINTN FileSize;
-  BOOLEAN BootPolicy;
-
-  virtual void
-  SetUp (
-    )
-  {
-    AuthenticationStatus = 0;
-    FileBuffer           = NULL;
-    FileSize             = 0;
-    BootPolicy           = FALSE;
-  }
-};
-
-TEST_F (CheckSignedImage, NormalFlowPkcs7) {
-  constexpr UINTN  CertSize   = sizeof (certs::TestCertDer);
-  constexpr UINTN  BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + CertSize;
-
-  UINT8  CertListBuffer[BufferSize] = { 0 };
-
-  PrepareCertList (
-    CertSize,
-    BufferSize,
-    &gEfiCertX509Guid,
-    &certs::TestCertDer[0],
-    (EFI_SIGNATURE_LIST *)&CertListBuffer
-    );
-
-  // Do not delete this. Otherwise, GetVariable from ExpectSignatureFoundInDb
-  // will match all calls.
-  testing::InSequence  s;
-
-  ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-  ExpectHashDBValue<BufferSize> (RtServicesMock, CertListBuffer, BufferSize);
-
-  FileBuffer = (VOID *)&images::PkcsCOFF;
-  FileSize   = sizeof (images::PkcsCOFF);
-  Status     = DxeImageVerificationHandler (
-                 AuthenticationStatus,
-                 &File,
-                 FileBuffer,
-                 FileSize,
-                 BootPolicy
-                 );
-  EXPECT_EQ (Status, EFI_SUCCESS);
-}
-
-TEST_F (CheckSignedImage, NormalFlowUefiGuid) {
-  constexpr UINTN  CertSize   = sizeof (certs::TestCertDer);
-  constexpr UINTN  BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + CertSize;
-
-  UINT8  CertListBuffer[BufferSize] = { 0 };
-
-  PrepareCertList (
-    CertSize,
-    BufferSize,
-    &gEfiCertX509Guid,
-    &certs::TestCertDer[0],
-    (EFI_SIGNATURE_LIST *)&CertListBuffer
-    );
-
-  // Do not delete this. Otherwise, GetVariable from ExpectSignatureFoundInDb
-  // will match all calls.
-  testing::InSequence  s;
-
-  ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-  ExpectHashDBValue<BufferSize> (RtServicesMock, CertListBuffer, BufferSize);
-
-  FileBuffer = (VOID *)&images::CertGuidCOFF;
-  FileSize   = sizeof (images::CertGuidCOFF);
-  Status     = DxeImageVerificationHandler (
-                 AuthenticationStatus,
-                 &File,
-                 FileBuffer,
-                 FileSize,
-                 BootPolicy
-                 );
-  EXPECT_EQ (Status, EFI_SUCCESS);
-}
-
-TEST_F (CheckSignedImage, NormalFlowTwoCerts) {
-  constexpr UINTN  CertSize          = sizeof (certs::TestCertDer);
-  constexpr UINTN  SignatureDataSize = sizeof (EFI_GUID) + CertSize;
-  constexpr UINTN  BufferSize        =
-    sizeof (EFI_SIGNATURE_LIST) + (SignatureDataSize * 2);
-
-  UINT8  CertListBuffer[BufferSize] = { 0 };
-
-  UINT8  InvalidCert[CertSize] = { 0 };
-
-  CopyMem (InvalidCert, certs::TestCertDer, CertSize);
-  InvalidCert[0] = 0xAA;
-
-  EFI_SIGNATURE_LIST  *CertList = (EFI_SIGNATURE_LIST *)&CertListBuffer;
-
-  CertList->SignatureListSize   = (UINT32)BufferSize;
-  CertList->SignatureHeaderSize = 0;
-  CertList->SignatureSize       = (UINT32)SignatureDataSize;
-  CopyGuid (&CertList->SignatureType, &gEfiCertX509Guid);
-
-  EFI_SIGNATURE_DATA  *Cert1 = (EFI_SIGNATURE_DATA *)(CertList + 1);
-
-  CopyGuid (&Cert1->SignatureOwner, &gEfiGlobalVariableGuid);
-  CopyMem (Cert1->SignatureData, InvalidCert, CertSize);
-
-  EFI_SIGNATURE_DATA  *Cert2 = (EFI_SIGNATURE_DATA *)((UINT8 *)Cert1 + SignatureDataSize);
-
-  CopyGuid (&Cert2->SignatureOwner, &gEfiGlobalVariableGuid);
-  CopyMem (Cert2->SignatureData, certs::TestCertDer, CertSize);
-
-  testing::InSequence  s;
-
-  ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-  ExpectHashDBValue<BufferSize> (RtServicesMock, CertListBuffer, BufferSize);
-
-  FileBuffer = (VOID *)&images::PkcsCOFF;
-  FileSize   = sizeof (images::PkcsCOFF);
-  Status     = DxeImageVerificationHandler (
-                 AuthenticationStatus,
-                 &File,
-                 FileBuffer,
-                 FileSize,
-                 BootPolicy
-                 );
-
-  EXPECT_EQ (Status, EFI_SUCCESS);
-}
-
-void
-UpdatePeAuthCodeHash (
-  UINT8        *PkcsCopy,
-  UINT32       HashType,
-  CONST UINT8  *HashValue,
-  UINTN        HashSize
-  )
-{
-  constexpr UINTN  HashOidOffset   = 0x408; // AuthData(0x3e8) + 32
-  constexpr UINTN  HashTagOffset   = 0x470; // AuthData + 132
-  constexpr UINTN  HashValueOffset = 0x472; // AuthData + 134
-
-  static const UINT8  OidSha1[]   = { 0x2B, 0x0E, 0x03, 0x02, 0x1A };
-  static const UINT8  OidSha256[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 };
-  static const UINT8  OidSha384[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02 };
-  static const UINT8  OidSha512[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03 };
-
-  const UINT8  *Oid;
-  UINTN        OidLength;
-
-  switch (HashType) {
-    case HASHALG_SHA1:
-      Oid       = OidSha1;
-      OidLength = sizeof (OidSha1);
-      break;
-    case HASHALG_SHA256:
-      Oid       = OidSha256;
-      OidLength = sizeof (OidSha256);
-      break;
-    case HASHALG_SHA384:
-      Oid       = OidSha384;
-      OidLength = sizeof (OidSha384);
-      break;
-    case HASHALG_SHA512:
-      Oid       = OidSha512;
-      OidLength = sizeof (OidSha512);
-      break;
-    default:
-      return;
-  }
-
-  CopyMem (PkcsCopy + HashOidOffset, Oid, OidLength);
-  PkcsCopy[HashTagOffset]     = 0x04; // ASN.1 Octet(value 0x04) string
-  PkcsCopy[HashTagOffset + 1] = (UINT8)HashSize;
-  CopyMem (PkcsCopy + HashValueOffset, HashValue, HashSize);
-}
-
-TEST_F (CheckSignedImage, NormalFlowPkcsNoCertHashAllowed) {
-  constexpr UINTN  Hash512Size = sizeof (images::PkcsCOFFSha512);
-  constexpr UINTN  Hash384Size = sizeof (images::PkcsCOFFSha384);
-  constexpr UINTN  Hash256Size = sizeof (images::PkcsCOFFSha256);
-  constexpr UINTN  Hash1Size   = sizeof (images::PkcsCOFFSha1);
-
-  constexpr UINTN  Hash512BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash512Size;
-  constexpr UINTN  Hash384BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash384Size;
-  constexpr UINTN  Hash256BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash256Size;
-  constexpr UINTN  Hash1BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + Hash1Size;
-
-  UINT8  Hash512CertListBuffer[Hash512BufferSize] = { 0 };
-  UINT8  Hash384CertListBuffer[Hash384BufferSize] = { 0 };
-  UINT8  Hash256CertListBuffer[Hash256BufferSize] = { 0 };
-  UINT8  Hash1CertListBuffer[Hash1BufferSize]     = { 0 };
-
-  UINT8  PkcsSha1Copy[sizeof (images::PkcsCOFF)];
-  UINT8  PkcsSha256Copy[sizeof (images::PkcsCOFF)];
-  UINT8  PkcsSha384Copy[sizeof (images::PkcsCOFF)];
-  UINT8  PkcsSha512Copy[sizeof (images::PkcsCOFF)];
-
-  CopyMem (PkcsSha1Copy, images::PkcsCOFF, sizeof (images::PkcsCOFF));
-  CopyMem (PkcsSha256Copy, images::PkcsCOFF, sizeof (images::PkcsCOFF));
-  CopyMem (PkcsSha384Copy, images::PkcsCOFF, sizeof (images::PkcsCOFF));
-  CopyMem (PkcsSha512Copy, images::PkcsCOFF, sizeof (images::PkcsCOFF));
-
-  UpdatePeAuthCodeHash (PkcsSha1Copy, HASHALG_SHA1, images::PkcsCOFFSha1, Hash1Size);
-  UpdatePeAuthCodeHash (PkcsSha256Copy, HASHALG_SHA256, images::PkcsCOFFSha256, Hash256Size);
-  UpdatePeAuthCodeHash (PkcsSha384Copy, HASHALG_SHA384, images::PkcsCOFFSha384, Hash384Size);
-  UpdatePeAuthCodeHash (PkcsSha512Copy, HASHALG_SHA512, images::PkcsCOFFSha512, Hash512Size);
-
-  PrepareCertList (
-    Hash512Size,
-    Hash512BufferSize,
-    &gEfiCertSha512Guid,
-    &images::PkcsCOFFSha512[0],
-    (EFI_SIGNATURE_LIST *)&Hash512CertListBuffer
-    );
-
-  {
-    testing::InSequence  s;
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-    ExpectNoSignatureHashDBValue<Hash512BufferSize> (
-      RtServicesMock,
-      Hash512CertListBuffer,
-      Hash512BufferSize
-      );
-
-    FileBuffer = (VOID *)&PkcsSha512Copy;
-    FileSize   = sizeof (images::PkcsCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_SUCCESS);
-  }
-
-  PrepareCertList (
-    Hash384Size,
-    Hash384BufferSize,
-    &gEfiCertSha384Guid,
-    &images::PkcsCOFFSha384[0],
-    (EFI_SIGNATURE_LIST *)&Hash384CertListBuffer
-    );
-
-  {
-    testing::InSequence  s;
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-    ExpectNoSignatureHashDBValue<Hash384BufferSize> (
-      RtServicesMock,
-      Hash384CertListBuffer,
-      Hash384BufferSize
-      );
-
-    FileBuffer = (VOID *)&PkcsSha384Copy;
-    FileSize   = sizeof (images::PkcsCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_SUCCESS);
-  }
-
-  PrepareCertList (
-    Hash256Size,
-    Hash256BufferSize,
-    &gEfiCertSha256Guid,
-    &images::PkcsCOFFSha256[0],
-    (EFI_SIGNATURE_LIST *)&Hash256CertListBuffer
-    );
-
-  {
-    testing::InSequence  s;
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-    ExpectNoSignatureHashDBValue<Hash256BufferSize> (
-      RtServicesMock,
-      Hash256CertListBuffer,
-      Hash256BufferSize
-      );
-
-    FileBuffer = (VOID *)&PkcsSha256Copy;
-    FileSize   = sizeof (images::PkcsCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_SUCCESS);
-  }
-
-  PrepareCertList (
-    Hash1Size,
-    Hash1BufferSize,
-    &gEfiCertSha1Guid,
-    &images::PkcsCOFFSha1[0],
-    (EFI_SIGNATURE_LIST *)&Hash1CertListBuffer
-    );
-
-  {
-    testing::InSequence  s;
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-    ExpectNoSignatureHashDBValue<Hash1BufferSize> (
-      RtServicesMock,
-      Hash1CertListBuffer,
-      Hash1BufferSize
-      );
-
-    FileBuffer = (VOID *)&PkcsSha1Copy;
-    FileSize   = sizeof (images::PkcsCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_SUCCESS);
-  }
-}
-
-TEST_F (CheckSignedImage, ForbiddenByDbxPkcs7Sign) {
-  constexpr UINTN  CertSize   = sizeof (certs::TestCertDer);
-  constexpr UINTN  BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + CertSize;
-
-  UINT8  CertListBuffer[BufferSize] = { 0 };
-
-  PrepareCertList (
-    CertSize,
-    BufferSize,
-    &gEfiCertX509Guid,
-    &certs::TestCertDer[0],
-    (EFI_SIGNATURE_LIST *)&CertListBuffer
-    );
-
-  // Do not delete this. Otherwise, GetVariable from ExpectCertForbiddenByDbx
-  // will match all calls.
-  testing::InSequence  s;
-
-  ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-  ExpectCertForbiddenByDbx<BufferSize> (
-    RtServicesMock,
-    CertListBuffer,
-    BufferSize
-    );
-
-  ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-  FileBuffer = (VOID *)&images::PkcsCOFF;
-  FileSize   = sizeof (images::PkcsCOFF);
-  Status     = DxeImageVerificationHandler (
-                 AuthenticationStatus,
-                 &File,
-                 FileBuffer,
-                 FileSize,
-                 BootPolicy
-                 );
-  EXPECT_EQ (Status, EFI_ACCESS_DENIED);
-}
-
-TEST_F (CheckSignedImage, ForbiddenByDbxUefiGuidSign) {
-  constexpr UINTN  CertSize   = sizeof (certs::TestCertDer);
-  constexpr UINTN  BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + CertSize;
-
-  UINT8  CertListBuffer[BufferSize] = { 0 };
-
-  PrepareCertList (
-    CertSize,
-    BufferSize,
-    &gEfiCertX509Guid,
-    &certs::TestCertDer[0],
-    (EFI_SIGNATURE_LIST *)&CertListBuffer
-    );
-
-  // Do not delete this. Otherwise, GetVariable from ExpectCertForbiddenByDbx
-  // will match all calls.
-  testing::InSequence  s;
-
-  ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-  ExpectCertForbiddenByDbx<BufferSize> (
-    RtServicesMock,
-    CertListBuffer,
-    BufferSize
-    );
-
-  ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-  FileBuffer = (VOID *)&images::CertGuidCOFF;
-  FileSize   = sizeof (images::CertGuidCOFF);
-  Status     = DxeImageVerificationHandler (
-                 AuthenticationStatus,
-                 &File,
-                 FileBuffer,
-                 FileSize,
-                 BootPolicy
-                 );
-  EXPECT_EQ (Status, EFI_ACCESS_DENIED);
-}
-
-TEST_F (CheckSignedImage, NoCertPkcs7SignNoHash) {
-  // This test also covers the code path for when a perfectly valid signature is
-  // missing from the 'db' variable, resulting in the error: "Image is signed
-  // but signature is not allowed by DB and %s hash of image is not found in
-  // DB/DBX."
-  constexpr UINTN  CertSize   = sizeof (certs::TestCertDer);
-  constexpr UINTN  BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + CertSize;
-
-  UINT8  InvalidCert[CertSize] = { 0 };
-
-  CopyMem (InvalidCert, images::PkcsCOFF, CertSize);
-
-  InvalidCert[0] = 0xAA;
-
-  UINT8  CertListBuffer[BufferSize] = { 0 };
-
-  PrepareCertList (
-    CertSize,
-    BufferSize,
-    &gEfiCertX509Guid,
-    InvalidCert,
-    (EFI_SIGNATURE_LIST *)&CertListBuffer
-    );
-
-  testing::InSequence  s;
-
-  ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-
-  ExpectHashDBValue<BufferSize> (RtServicesMock, CertListBuffer, BufferSize);
-
-  ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-  FileBuffer = (VOID *)&images::PkcsCOFF;
-  FileSize   = sizeof (images::PkcsCOFF);
-  Status     = DxeImageVerificationHandler (
-                 AuthenticationStatus,
-                 &File,
-                 FileBuffer,
-                 FileSize,
-                 BootPolicy
-                 );
-  EXPECT_EQ (Status, EFI_ACCESS_DENIED);
-}
-
-TEST_F (CheckSignedImage, ForbiddenByDBxHash) {
-  constexpr UINTN  CertSize    = sizeof (certs::TestCertDer);
-  constexpr UINTN  Hash512Size = sizeof (images::PkcsCOFFSha512);
-  constexpr UINTN  Hash384Size = sizeof (images::PkcsCOFFSha384);
-  constexpr UINTN  Hash256Size = sizeof (images::PkcsCOFFSha256);
-  constexpr UINTN  Hash1Size   = sizeof (images::PkcsCOFFSha1);
-
-  constexpr UINTN  BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + CertSize;
-  constexpr UINTN  Hash512BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash512Size;
-  constexpr UINTN  Hash384BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash384Size;
-  constexpr UINTN  Hash256BufferSize = sizeof (EFI_SIGNATURE_LIST) +
-                                       sizeof (EFI_SIGNATURE_DATA) - 1 +
-                                       Hash256Size;
-  constexpr UINTN  Hash1BufferSize =
-    sizeof (EFI_SIGNATURE_LIST) + sizeof (EFI_SIGNATURE_DATA) - 1 + Hash1Size;
-
-  UINT8  CertListBuffer[BufferSize]               = { 0 };
-  UINT8  Hash512CertListBuffer[Hash512BufferSize] = { 0 };
-  UINT8  Hash384CertListBuffer[Hash384BufferSize] = { 0 };
-  UINT8  Hash256CertListBuffer[Hash256BufferSize] = { 0 };
-  UINT8  Hash1CertListBuffer[Hash1BufferSize]     = { 0 };
-
-  UINT8  PkcsSha1Copy[sizeof (images::PkcsCOFF)];
-  UINT8  PkcsSha256Copy[sizeof (images::PkcsCOFF)];
-  UINT8  PkcsSha384Copy[sizeof (images::PkcsCOFF)];
-  UINT8  PkcsSha512Copy[sizeof (images::PkcsCOFF)];
-
-  CopyMem (PkcsSha1Copy, images::PkcsCOFF, sizeof (images::PkcsCOFF));
-  CopyMem (PkcsSha256Copy, images::PkcsCOFF, sizeof (images::PkcsCOFF));
-  CopyMem (PkcsSha384Copy, images::PkcsCOFF, sizeof (images::PkcsCOFF));
-  CopyMem (PkcsSha512Copy, images::PkcsCOFF, sizeof (images::PkcsCOFF));
-
-  UpdatePeAuthCodeHash (PkcsSha1Copy, HASHALG_SHA1, images::PkcsCOFFSha1, Hash1Size);
-  UpdatePeAuthCodeHash (PkcsSha256Copy, HASHALG_SHA256, images::PkcsCOFFSha256, Hash256Size);
-  UpdatePeAuthCodeHash (PkcsSha384Copy, HASHALG_SHA384, images::PkcsCOFFSha384, Hash384Size);
-  UpdatePeAuthCodeHash (PkcsSha512Copy, HASHALG_SHA512, images::PkcsCOFFSha512, Hash512Size);
-
-  PrepareCertList (
-    CertSize,
-    BufferSize,
-    &gEfiCertX509Guid,
-    certs::TestCertDer,
-    (EFI_SIGNATURE_LIST *)&CertListBuffer
-    );
-
-  PrepareCertList (
-    Hash512Size,
-    Hash512BufferSize,
-    &gEfiCertSha512Guid,
-    &images::PkcsCOFFSha512[0],
-    (EFI_SIGNATURE_LIST *)&Hash512CertListBuffer
-    );
-
-  {
-    testing::InSequence  s;
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-    ExpectForbiddenByDBxHash<BufferSize, Hash512BufferSize> (
-      RtServicesMock,
-      CertListBuffer,
-      BufferSize,
-      Hash512CertListBuffer,
-      Hash512BufferSize
-      );
-    ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-    FileBuffer = (VOID *)&PkcsSha512Copy;
-    FileSize   = sizeof (images::PkcsCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_ACCESS_DENIED);
-  }
-
-  PrepareCertList (
-    Hash384Size,
-    Hash384BufferSize,
-    &gEfiCertSha384Guid,
-    &images::PkcsCOFFSha384[0],
-    (EFI_SIGNATURE_LIST *)&Hash384CertListBuffer
-    );
-
-  {
-    testing::InSequence  s;
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-    ExpectForbiddenByDBxHash<BufferSize, Hash384BufferSize> (
-      RtServicesMock,
-      CertListBuffer,
-      BufferSize,
-      Hash384CertListBuffer,
-      Hash384BufferSize
-      );
-    ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-    FileBuffer = (VOID *)&PkcsSha384Copy;
-    FileSize   = sizeof (images::PkcsCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_ACCESS_DENIED);
-  }
-
-  PrepareCertList (
-    Hash256Size,
-    Hash256BufferSize,
-    &gEfiCertSha256Guid,
-    &images::PkcsCOFFSha256[0],
-    (EFI_SIGNATURE_LIST *)&Hash256CertListBuffer
-    );
-
-  {
-    testing::InSequence  s;
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-    ExpectForbiddenByDBxHash<BufferSize, Hash256BufferSize> (
-      RtServicesMock,
-      CertListBuffer,
-      BufferSize,
-      Hash256CertListBuffer,
-      Hash256BufferSize
-      );
-    ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-    FileBuffer = (VOID *)&PkcsSha256Copy;
-    FileSize   = sizeof (images::PkcsCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_ACCESS_DENIED);
-  }
-
-  PrepareCertList (
-    Hash1Size,
-    Hash1BufferSize,
-    &gEfiCertSha1Guid,
-    &images::PkcsCOFFSha1[0],
-    (EFI_SIGNATURE_LIST *)&Hash1CertListBuffer
-    );
-
-  {
-    testing::InSequence  s;
-    ExpectBeforeHashCheck (BsMock, DevicePathMock, RtServicesMock);
-    ExpectForbiddenByDBxHash<BufferSize, Hash1BufferSize> (
-      RtServicesMock,
-      CertListBuffer,
-      BufferSize,
-      Hash1CertListBuffer,
-      Hash1BufferSize
-      );
-    ExpectFailureJump (DevicePathMock, UefiMock, BsMock);
-
-    FileBuffer = (VOID *)&PkcsSha1Copy;
-    FileSize   = sizeof (images::PkcsCOFF);
-    Status     = DxeImageVerificationHandler (
-                   AuthenticationStatus,
-                   &File,
-                   FileBuffer,
-                   FileSize,
-                   BootPolicy
-                   );
-    EXPECT_EQ (Status, EFI_ACCESS_DENIED);
-  }
+    .WillOnce (Return (EFI_SUCCESS));
+  EXPECT_CALL (BaseCryptLibMock, GetCryptoOpCapability (_, _, _))
+    .WillOnce (Return (EFI_UNSUPPORTED));
+
+  EXPECT_EQ (DxeImageVerificationLibConstructor (NULL, NULL), EFI_SUCCESS);
 }
 
 int

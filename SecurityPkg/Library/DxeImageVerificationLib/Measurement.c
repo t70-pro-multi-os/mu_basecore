@@ -1,62 +1,100 @@
 /** @file
-  Measure TCG required variable.
+  Secure Boot authority measurement for the DXE Image Verification Library.
 
-Copyright (c) 2013 - 2018, Intel Corporation. All rights reserved.<BR>
-SPDX-License-Identifier: BSD-2-Clause-Patent
+  When an image is authorized by an entry in the `db` signature database, the
+  EFI_SIGNATURE_DATA entry that authorized it is measured into PCR 7 as an
+  EV_EFI_VARIABLE_AUTHORITY event. This records which trust anchor authorized
+  the image (not the image content). Each unique authority entry is measured
+  at most once per boot; the module-global MEASURED_AUTHORITIES state, obtained
+  through GetMeasuredAuthorities (), provides the de-duplication.
 
+  Caution: This file consumes external input (the signature databases that the
+  authority entries are copied from). All inputs must be treated as
+  attacker-controlled.
+
+  Copyright (c) 2013 - 2018, Intel Corporation. All rights reserved.<BR>
+  Copyright (C) Microsoft Corporation. All rights reserved.<BR>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
-#include <PiDxe.h>
-#include <Guid/ImageAuthentication.h>
-#include <IndustryStandard/UefiTcgPlatform.h>
+#include "DxeImageVerificationLib.h"
 
-#include <Library/UefiBootServicesTableLib.h>
+#include <IndustryStandard/UefiTcgPlatform.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
-#include <Library/MemoryAllocationLib.h>
 #include <Library/BaseMemoryLib.h>
-#include <Library/DebugLib.h>
-#include <Library/BaseLib.h>
+#include <Library/SafeIntLib.h>
 #include <Library/TpmMeasurementLib.h>
 
+//
+// Number of MEASURED_VARIABLE slots to grow the tracking list by each time it
+// fills up.
+//
+#define MEASURED_AUTHORITY_COUNT_INCREMENT  0x100
+
+//
+// Mapping of (VariableName, VendorGuid) pairs that are treated as Secure Boot
+// authority variables. Only entries authorized by these variables are measured
+// into PCR 7.
+//
 typedef struct {
   CHAR16      *VariableName;
   EFI_GUID    *VendorGuid;
-} VARIABLE_TYPE;
+} AUTHORITY_VARIABLE;
 
-typedef struct {
-  CHAR16      *VariableName;
-  EFI_GUID    *VendorGuid;
-  VOID        *Data;
-  UINTN       Size;
-} VARIABLE_RECORD;
-
-#define  MEASURED_AUTHORITY_COUNT_MAX  0x100
-
-UINTN            mMeasuredAuthorityCount    = 0;
-UINTN            mMeasuredAuthorityCountMax = 0;
-VARIABLE_RECORD  *mMeasuredAuthorityList    = NULL;
-
-VARIABLE_TYPE  mVariableType[] = {
+STATIC AUTHORITY_VARIABLE  mAuthorityVariables[] = {
   { EFI_IMAGE_SECURITY_DATABASE, &gEfiImageSecurityDatabaseGuid },
 };
 
+//
+// Module-global authority measurement state. The only consumer that touches
+// this global directly is GetMeasuredAuthorities (); every other function
+// operates on a caller-supplied MEASURED_AUTHORITIES pointer so it can be unit
+// tested without global state.
+//
+STATIC MEASURED_AUTHORITIES  mMeasuredAuthorities = { NULL, 0, 0 };
+
 /**
-  This function will check if VarName should be recorded and return the address of VarName if it is needed.
+  Return the module-global authority measurement state.
 
-  @param[in]  VarName           A Null-terminated string that is the name of the vendor's variable.
+  The returned pointer references storage that persists for the lifetime of
+  the module so that measurement de-duplication is maintained across every
+  image the verification handler processes.
 
-  @return the address of VarName.
+  @return  Pointer to the module-global MEASURED_AUTHORITIES instance.
+**/
+MEASURED_AUTHORITIES *
+GetMeasuredAuthorities (
+  VOID
+  )
+{
+  return &mMeasuredAuthorities;
+}
+
+/**
+  Return the canonical storage for a Secure Boot authority variable name.
+
+  Measured records reference canonical name storage owned by this module so
+  that the records remain valid independent of the caller's buffers.
+
+  @param[in]  VariableName  A Null-terminated authority variable name.
+
+  @return  The canonical pointer for VariableName, or NULL if VariableName is
+           not a known authority variable.
 **/
 CHAR16 *
-AssignVarName (
-  IN      CHAR16  *VarName
+AssignVariableName (
+  IN CHAR16  *VariableName
   )
 {
   UINTN  Index;
 
-  for (Index = 0; Index < sizeof (mVariableType)/sizeof (mVariableType[0]); Index++) {
-    if (StrCmp (VarName, mVariableType[Index].VariableName) == 0) {
-      return mVariableType[Index].VariableName;
+  if (VariableName == NULL) {
+    return NULL;
+  }
+
+  for (Index = 0; Index < ARRAY_SIZE (mAuthorityVariables); Index++) {
+    if (StrCmp (VariableName, mAuthorityVariables[Index].VariableName) == 0) {
+      return mAuthorityVariables[Index].VariableName;
     }
   }
 
@@ -64,22 +102,30 @@ AssignVarName (
 }
 
 /**
-  This function will check if VendorGuid should be recorded and return the address of VendorGuid if it is needed.
+  Return the canonical storage for a Secure Boot authority vendor GUID.
 
-  @param[in]  VendorGuid        A unique identifier for the vendor.
+  Measured records reference canonical GUID storage owned by this module so
+  that the records remain valid independent of the caller's buffers.
 
-  @return the address of VendorGuid.
+  @param[in]  VendorGuid  A vendor GUID to canonicalize.
+
+  @return  The canonical pointer for VendorGuid, or NULL if VendorGuid is not a
+           known authority vendor GUID.
 **/
 EFI_GUID *
 AssignVendorGuid (
-  IN      EFI_GUID  *VendorGuid
+  IN EFI_GUID  *VendorGuid
   )
 {
   UINTN  Index;
 
-  for (Index = 0; Index < sizeof (mVariableType)/sizeof (mVariableType[0]); Index++) {
-    if (CompareGuid (VendorGuid, mVariableType[Index].VendorGuid)) {
-      return mVariableType[Index].VendorGuid;
+  if (VendorGuid == NULL) {
+    return NULL;
+  }
+
+  for (Index = 0; Index < ARRAY_SIZE (mAuthorityVariables); Index++) {
+    if (CompareGuid (VendorGuid, mAuthorityVariables[Index].VendorGuid)) {
+      return mAuthorityVariables[Index].VendorGuid;
     }
   }
 
@@ -87,104 +133,14 @@ AssignVendorGuid (
 }
 
 /**
-  This function will add variable information to MeasuredAuthorityList.
+  Determine whether a variable is a Secure Boot authority variable.
 
-  @param[in]  VarName           A Null-terminated string that is the name of the vendor's variable.
-  @param[in]  VendorGuid        A unique identifier for the vendor.
-  @param[in]  VarData           The content of the variable data.
-  @param[in]  VarSize           The size of the variable data.
+  @param[in]  VariableName  A Null-terminated variable name.
+  @param[in]  VendorGuid    The variable's vendor GUID.
 
-  @retval EFI_SUCCESS           Operation completed successfully.
-  @retval EFI_OUT_OF_RESOURCES  Out of memory.
-**/
-EFI_STATUS
-AddDataMeasured (
-  IN      CHAR16    *VarName,
-  IN      EFI_GUID  *VendorGuid,
-  IN      VOID      *Data,
-  IN      UINTN     Size
-  )
-{
-  VARIABLE_RECORD  *NewMeasuredAuthorityList;
-
-  ASSERT (mMeasuredAuthorityCount <= mMeasuredAuthorityCountMax);
-  if (mMeasuredAuthorityCount == mMeasuredAuthorityCountMax) {
-    //
-    // Need enlarge
-    //
-    NewMeasuredAuthorityList = AllocateZeroPool (sizeof (VARIABLE_RECORD) * (mMeasuredAuthorityCountMax + MEASURED_AUTHORITY_COUNT_MAX));
-    if (NewMeasuredAuthorityList == NULL) {
-      return EFI_OUT_OF_RESOURCES;
-    }
-
-    if (mMeasuredAuthorityList != NULL) {
-      CopyMem (NewMeasuredAuthorityList, mMeasuredAuthorityList, sizeof (VARIABLE_RECORD) * mMeasuredAuthorityCount);
-      FreePool (mMeasuredAuthorityList);
-    }
-
-    mMeasuredAuthorityList      = NewMeasuredAuthorityList;
-    mMeasuredAuthorityCountMax += MEASURED_AUTHORITY_COUNT_MAX;
-  }
-
-  //
-  // Add new entry
-  //
-  mMeasuredAuthorityList[mMeasuredAuthorityCount].VariableName = AssignVarName (VarName);
-  mMeasuredAuthorityList[mMeasuredAuthorityCount].VendorGuid   = AssignVendorGuid (VendorGuid);
-  mMeasuredAuthorityList[mMeasuredAuthorityCount].Size         = Size;
-  mMeasuredAuthorityList[mMeasuredAuthorityCount].Data         = AllocatePool (Size);
-  if (mMeasuredAuthorityList[mMeasuredAuthorityCount].Data == NULL) {
-    return EFI_OUT_OF_RESOURCES;
-  }
-
-  CopyMem (mMeasuredAuthorityList[mMeasuredAuthorityCount].Data, Data, Size);
-  mMeasuredAuthorityCount++;
-
-  return EFI_SUCCESS;
-}
-
-/**
-  This function will return if this variable is already measured.
-
-  @param[in]  VarName           A Null-terminated string that is the name of the vendor's variable.
-  @param[in]  VendorGuid        A unique identifier for the vendor.
-  @param[in]  VarData           The content of the variable data.
-  @param[in]  VarSize           The size of the variable data.
-
-  @retval TRUE  The data is already measured.
-  @retval FALSE The data is not measured yet.
-**/
-BOOLEAN
-IsDataMeasured (
-  IN      CHAR16    *VarName,
-  IN      EFI_GUID  *VendorGuid,
-  IN      VOID      *Data,
-  IN      UINTN     Size
-  )
-{
-  UINTN  Index;
-
-  for (Index = 0; Index < mMeasuredAuthorityCount; Index++) {
-    if ((StrCmp (VarName, mMeasuredAuthorityList[Index].VariableName) == 0) &&
-        (CompareGuid (VendorGuid, mMeasuredAuthorityList[Index].VendorGuid)) &&
-        (CompareMem (Data, mMeasuredAuthorityList[Index].Data, Size) == 0) &&
-        (Size == mMeasuredAuthorityList[Index].Size))
-    {
-      return TRUE;
-    }
-  }
-
-  return FALSE;
-}
-
-/**
-  This function will return if this variable is SecureAuthority Variable.
-
-  @param[in]  VariableName      A Null-terminated string that is the name of the vendor's variable.
-  @param[in]  VendorGuid        A unique identifier for the vendor.
-
-  @retval TRUE  This is SecureAuthority Variable
-  @retval FALSE This is not SecureAuthority Variable
+  @retval TRUE   The variable is a Secure Boot authority variable.
+  @retval FALSE  The variable is not a Secure Boot authority variable, or a
+                 required pointer was NULL.
 **/
 BOOLEAN
 IsSecureAuthorityVariable (
@@ -194,9 +150,13 @@ IsSecureAuthorityVariable (
 {
   UINTN  Index;
 
-  for (Index = 0; Index < sizeof (mVariableType)/sizeof (mVariableType[0]); Index++) {
-    if ((StrCmp (VariableName, mVariableType[Index].VariableName) == 0) &&
-        (CompareGuid (VendorGuid, mVariableType[Index].VendorGuid)))
+  if ((VariableName == NULL) || (VendorGuid == NULL)) {
+    return FALSE;
+  }
+
+  for (Index = 0; Index < ARRAY_SIZE (mAuthorityVariables); Index++) {
+    if ((StrCmp (VariableName, mAuthorityVariables[Index].VariableName) == 0) &&
+        CompareGuid (VendorGuid, mAuthorityVariables[Index].VendorGuid))
     {
       return TRUE;
     }
@@ -206,39 +166,164 @@ IsSecureAuthorityVariable (
 }
 
 /**
-  Measure and log an EFI variable, and extend the measurement result into a specific PCR.
+  Determine whether an authority entry has already been measured this boot.
 
-  @param[in]  VarName           A Null-terminated string that is the name of the vendor's variable.
-  @param[in]  VendorGuid        A unique identifier for the vendor.
-  @param[in]  VarData           The content of the variable data.
-  @param[in]  VarSize           The size of the variable data.
+  @param[in]  Measured      Authority measurement state to consult.
+  @param[in]  VariableName  Name of the variable that authorized the image.
+  @param[in]  VendorGuid    Vendor GUID of the variable that authorized the image.
+  @param[in]  Data          The EFI_SIGNATURE_DATA entry that authorized the image.
+  @param[in]  Size          Size, in bytes, of Data.
 
-  @retval EFI_SUCCESS           Operation completed successfully.
-  @retval EFI_OUT_OF_RESOURCES  Out of memory.
-  @retval EFI_DEVICE_ERROR      The operation was unsuccessful.
+  @retval TRUE   The entry has already been measured.
+  @retval FALSE  The entry has not been measured, or a required pointer was NULL.
+**/
+BOOLEAN
+IsDataMeasured (
+  IN CONST MEASURED_AUTHORITIES  *Measured,
+  IN CHAR16                      *VariableName,
+  IN EFI_GUID                    *VendorGuid,
+  IN VOID                        *Data,
+  IN UINTN                       Size
+  )
+{
+  UINTN  Index;
 
+  if ((Measured == NULL) || (VariableName == NULL) || (VendorGuid == NULL) || (Data == NULL)) {
+    return FALSE;
+  }
+
+  for (Index = 0; Index < Measured->Count; Index++) {
+    if ((Measured->List[Index].VariableName != NULL) &&
+        (Measured->List[Index].VendorGuid != NULL) &&
+        (Measured->List[Index].Data != NULL) &&
+        (Size == Measured->List[Index].Size) &&
+        (StrCmp (VariableName, Measured->List[Index].VariableName) == 0) &&
+        CompareGuid (VendorGuid, Measured->List[Index].VendorGuid) &&
+        (CompareMem (Data, Measured->List[Index].Data, Size) == 0))
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+/**
+  Record an authority entry as measured, growing the tracking list as needed.
+
+  A private copy of Data is allocated so the record remains valid independent
+  of the caller's buffer.
+
+  @param[in,out]  Measured      Authority measurement state to update.
+  @param[in]      VariableName  Name of the variable that authorized the image.
+  @param[in]      VendorGuid    Vendor GUID of the variable that authorized the image.
+  @param[in]      Data          The EFI_SIGNATURE_DATA entry that authorized the image.
+  @param[in]      Size          Size, in bytes, of Data.
+
+  @retval EFI_SUCCESS            The entry was recorded.
+  @retval EFI_INVALID_PARAMETER  A required pointer was NULL or Size was 0.
+  @retval EFI_OUT_OF_RESOURCES   A required allocation failed.
 **/
 EFI_STATUS
-EFIAPI
+AddDataMeasured (
+  IN OUT MEASURED_AUTHORITIES  *Measured,
+  IN     CHAR16                *VariableName,
+  IN     EFI_GUID              *VendorGuid,
+  IN     VOID                  *Data,
+  IN     UINTN                 Size
+  )
+{
+  MEASURED_VARIABLE  *NewList;
+
+  if ((Measured == NULL) || (VariableName == NULL) || (VendorGuid == NULL) ||
+      (Data == NULL) || (Size == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ASSERT (Measured->Count <= Measured->Max);
+
+  if (Measured->Count == Measured->Max) {
+    NewList = AllocateZeroPool (
+                sizeof (MEASURED_VARIABLE) * (Measured->Max + MEASURED_AUTHORITY_COUNT_INCREMENT)
+                );
+    if (NewList == NULL) {
+      return EFI_OUT_OF_RESOURCES;
+    }
+
+    if (Measured->List != NULL) {
+      CopyMem (NewList, Measured->List, sizeof (MEASURED_VARIABLE) * Measured->Count);
+      FreePool (Measured->List);
+    }
+
+    Measured->List = NewList;
+    Measured->Max += MEASURED_AUTHORITY_COUNT_INCREMENT;
+  }
+
+  Measured->List[Measured->Count].Data = AllocateCopyPool (Size, Data);
+  if (Measured->List[Measured->Count].Data == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Measured->List[Measured->Count].VariableName = AssignVariableName (VariableName);
+  Measured->List[Measured->Count].VendorGuid   = AssignVendorGuid (VendorGuid);
+  Measured->List[Measured->Count].Size         = Size;
+  Measured->Count++;
+
+  return EFI_SUCCESS;
+}
+
+/**
+  Measure and log an EFI variable, and extend the measurement into PCR 7.
+
+  @param[in]  VarName     A Null-terminated authority variable name.
+  @param[in]  VendorGuid  The variable's vendor GUID.
+  @param[in]  VarData     The EFI_SIGNATURE_DATA entry that authorized the image.
+  @param[in]  VarSize     Size, in bytes, of VarData.
+
+  @retval EFI_SUCCESS            The measurement completed successfully.
+  @retval EFI_INVALID_PARAMETER  A required pointer was NULL or the event size exceeds MAX_UINT32.
+  @retval EFI_OUT_OF_RESOURCES   A required allocation failed.
+  @retval EFI_DEVICE_ERROR       The measurement was unsuccessful.
+**/
+EFI_STATUS
 MeasureVariable (
-  IN      CHAR16    *VarName,
-  IN      EFI_GUID  *VendorGuid,
-  IN      VOID      *VarData,
-  IN      UINTN     VarSize
+  IN CHAR16    *VarName,
+  IN EFI_GUID  *VendorGuid,
+  IN VOID      *VarData,
+  IN UINTN     VarSize
   )
 {
   EFI_STATUS          Status;
   UINTN               VarNameLength;
   UEFI_VARIABLE_DATA  *VarLog;
+  UINTN               VarLogSizeNative;
   UINT32              VarLogSize;
 
+  if ((VarName == NULL) || (VendorGuid == NULL) || (VarData == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
   //
-  // The UEFI_VARIABLE_DATA.VariableData value shall be the EFI_SIGNATURE_DATA value
-  // from the EFI_SIGNATURE_LIST that contained the authority that was used to validate the image
+  // The UEFI_VARIABLE_DATA.VariableData value shall be the EFI_SIGNATURE_DATA
+  // value from the EFI_SIGNATURE_LIST that contained the authority that was
+  // used to validate the image.
   //
   VarNameLength = StrLen (VarName);
-  VarLogSize    = (UINT32)(sizeof (*VarLog) + VarNameLength * sizeof (*VarName) + VarSize
-                           - sizeof (VarLog->UnicodeName) - sizeof (VarLog->VariableData));
+  if (EFI_ERROR (SafeUintnMult (VarNameLength, sizeof (*VarName), &VarLogSizeNative)) ||
+      EFI_ERROR (
+        SafeUintnAdd (
+          VarLogSizeNative,
+          sizeof (*VarLog) - sizeof (VarLog->UnicodeName) - sizeof (VarLog->VariableData),
+          &VarLogSizeNative
+          )
+        ) ||
+      EFI_ERROR (SafeUintnAdd (VarLogSizeNative, VarSize, &VarLogSizeNative)) ||
+      EFI_ERROR (SafeUintnToUint32 (VarLogSizeNative, &VarLogSize)))
+  {
+    DEBUG ((DEBUG_ERROR, "DxeImageVerificationLib: authority event exceeds size limit.\n"));
+    return EFI_INVALID_PARAMETER;
+  }
 
   VarLog = (UEFI_VARIABLE_DATA *)AllocateZeroPool (VarLogSize);
   if (VarLog == NULL) {
@@ -259,7 +344,7 @@ MeasureVariable (
     VarSize
     );
 
-  DEBUG ((DEBUG_INFO, "DxeImageVerification: MeasureVariable (Pcr - %x, EventType - %x, ", (UINTN)7, (UINTN)EV_EFI_VARIABLE_AUTHORITY));
+  DEBUG ((DEBUG_INFO, "DxeImageVerificationLib: MeasureVariable (Pcr - %x, EventType - %x, ", (UINTN)7, (UINTN)EV_EFI_VARIABLE_AUTHORITY));
   DEBUG ((DEBUG_INFO, "VariableName - %s, VendorGuid - %g)\n", VarName, VendorGuid));
 
   Status = TpmMeasureAndLogData (
@@ -276,46 +361,54 @@ MeasureVariable (
 }
 
 /**
-  SecureBoot Hook for processing image verification.
+  Measure a Secure Boot authority entry into PCR 7, skipping entries that have
+  already been measured this boot.
 
-  @param[in] VariableName                 Name of Variable to be found.
-  @param[in] VendorGuid                   Variable vendor GUID.
-  @param[in] DataSize                     Size of Data found. If size is less than the
-                                          data, this value contains the required size.
-  @param[in] Data                         Data pointer.
+  If VariableName / VendorGuid do not identify a Secure Boot authority
+  variable, or the supplied data has already been measured, the call is a
+  no-op. Otherwise the data is measured via TpmMeasureAndLogData and recorded
+  in Measured so subsequent identical entries are not measured again.
 
+  @param[in,out]  Measured      Authority measurement state to consult and update.
+  @param[in]      VariableName  Name of the variable that authorized the image.
+  @param[in]      VendorGuid    Vendor GUID of the variable that authorized the image.
+  @param[in]      Authority     The `db` authority that authorized the image, whose Data / Size
+                                identify the EFI_SIGNATURE_DATA entry to measure.
 **/
 VOID
-EFIAPI
 SecureBootHook (
-  IN CHAR16    *VariableName,
-  IN EFI_GUID  *VendorGuid,
-  IN UINTN     DataSize,
-  IN VOID      *Data
+  IN OUT MEASURED_AUTHORITIES   *Measured,
+  IN     CHAR16                 *VariableName,
+  IN     EFI_GUID               *VendorGuid,
+  IN     CONST IMAGE_AUTHORITY  *Authority
   )
 {
   EFI_STATUS  Status;
+  VOID        *Data;
+  UINTN       DataSize;
+
+  if ((Measured == NULL) || (Authority == NULL) ||
+      (Authority->Data == NULL) || (Authority->Size == 0))
+  {
+    return;
+  }
+
+  Data     = (VOID *)Authority->Data;
+  DataSize = Authority->Size;
 
   if (!IsSecureAuthorityVariable (VariableName, VendorGuid)) {
     return;
   }
 
-  if (IsDataMeasured (VariableName, VendorGuid, Data, DataSize)) {
-    DEBUG ((DEBUG_ERROR, "MeasureSecureAuthorityVariable - IsDataMeasured\n"));
+  if (IsDataMeasured (Measured, VariableName, VendorGuid, Data, DataSize)) {
+    DEBUG ((DEBUG_INFO, "DxeImageVerificationLib: authority already measured.\n"));
     return;
   }
 
-  Status = MeasureVariable (
-             VariableName,
-             VendorGuid,
-             Data,
-             DataSize
-             );
-  DEBUG ((DEBUG_INFO, "MeasureBootPolicyVariable - %r\n", Status));
+  Status = MeasureVariable (VariableName, VendorGuid, Data, DataSize);
+  DEBUG ((DEBUG_INFO, "DxeImageVerificationLib: MeasureVariable - %r\n", Status));
 
   if (!EFI_ERROR (Status)) {
-    AddDataMeasured (VariableName, VendorGuid, Data, DataSize);
+    AddDataMeasured (Measured, VariableName, VendorGuid, Data, DataSize);
   }
-
-  return;
 }

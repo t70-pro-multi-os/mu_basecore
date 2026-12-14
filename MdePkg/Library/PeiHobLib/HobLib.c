@@ -7,7 +7,6 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include <PiPei.h>
-#include <Uefi/UefiSpec.h>
 
 #include <Guid/MemoryAllocationHob.h>
 
@@ -82,6 +81,36 @@ GetNextHob (
   //
   while (!END_OF_HOB_LIST (Hob)) {
     if (Hob.Header->HobType == Type) {
+      return Hob.Raw;
+    }
+
+    Hob.Raw = GET_NEXT_HOB (Hob);
+  }
+
+  return NULL;
+}
+
+/**
+  Returns the next Resource Descriptor HOB from the starting HOB.
+
+  @param  HobStart      The starting HOB pointer to search from.
+
+  @return The next Resource Descriptor HOB from the starting HOB.
+
+**/
+VOID *
+EFIAPI
+GetNextResourceHob (
+  IN CONST VOID  *HobStart
+  )
+{
+  EFI_PEI_HOB_POINTERS  Hob;
+
+  ASSERT (HobStart != NULL);
+
+  Hob.Raw = (UINT8 *)HobStart;
+  while (!END_OF_HOB_LIST (Hob)) {
+    if (IS_RESOURCE_DESCRIPTOR_HOB (Hob)) {
       return Hob.Raw;
     }
 
@@ -343,57 +372,50 @@ BuildResourceDescriptorWithOwnerHob (
   CopyGuid (&Hob->Owner, OwnerGUID);
 }
 
-// MU_CHANGE Start: Add BuildResourceDescriptorV2 function
-
 /**
-  Builds a HOB that describes a chunk of system memory with memory attributes.
+Builds a HOB that describes a chunk of system memory with memory attributes.
 
-  This function builds a HOB that describes a chunk of system memory.
-  It can only be invoked during PEI phase;
-  for DXE phase, it will ASSERT() since PEI HOB is read-only for DXE phase.
+This function builds a HOB that describes a chunk of system memory.
+If there is no additional space for HOB creation, then ASSERT().
 
-  If there is no additional space for HOB creation, then ASSERT().
-
-  @param  ResourceType          The type of resource described by this HOB.
-  @param  ResourceAttribute     The resource attributes of the memory described by this HOB.
-  @param  PhysicalStart         The 64 bit physical address of memory described by this HOB.
-  @param  NumberOfBytes         The length of the memory described by this HOB in bytes.
-  @param  EfiMemoryAttributes   The memory attribute for the memory described by this HOB.
-  @param  OwnerGUID             GUID for the owner of this resource.
+@param  ResourceType               The type of resource described by this HOB.
+@param  ResourceCapabilities       The resource capabilities of the memory described by this HOB.
+@param  PhysicalStart              The 64 bit physical address of memory described by this HOB.
+@param  ResourceLength             The length of the memory described by this HOB in bytes.
+@param  ResourceMemoryAttributes   The memory attribute for the memory described by this HOB.
+@param  OwnerGuid                  GUID for the owner of this resource.
 
 **/
 VOID
 EFIAPI
-BuildResourceDescriptorV2 (
+BuildResourceDescriptor2Hob (
   IN EFI_RESOURCE_TYPE            ResourceType,
-  IN EFI_RESOURCE_ATTRIBUTE_TYPE  ResourceAttribute,
+  IN EFI_RESOURCE_ATTRIBUTE_TYPE  ResourceCapabilities,
   IN EFI_PHYSICAL_ADDRESS         PhysicalStart,
-  IN UINT64                       NumberOfBytes,
-  IN UINT64                       EfiMemoryAttributes,
-  IN EFI_GUID                     *OwnerGUID OPTIONAL
+  IN UINT64                       ResourceLength,
+  IN UINT64                       ResourceMemoryAttributes,
+  IN EFI_GUID                     *OwnerGuid OPTIONAL
   )
 {
-  EFI_HOB_RESOURCE_DESCRIPTOR_V2  *Hob;
+  EFI_HOB_RESOURCE_DESCRIPTOR2  *Hob;
 
-  Hob = InternalPeiCreateHob (EFI_HOB_TYPE_RESOURCE_DESCRIPTOR2, (UINT16)sizeof (EFI_HOB_RESOURCE_DESCRIPTOR_V2));
+  Hob = InternalPeiCreateHob (EFI_HOB_TYPE_RESOURCE_DESCRIPTOR2, (UINT16)sizeof (EFI_HOB_RESOURCE_DESCRIPTOR2));
   if (Hob == NULL) {
     return;
   }
 
-  Hob->V1.ResourceType      = ResourceType;
-  Hob->V1.ResourceAttribute = ResourceAttribute;
-  Hob->V1.PhysicalStart     = PhysicalStart;
-  Hob->V1.ResourceLength    = NumberOfBytes;
-  Hob->Attributes           = EfiMemoryAttributes;
+  Hob->ResourceType             = ResourceType;
+  Hob->ResourceCapabilities     = ResourceCapabilities;
+  Hob->PhysicalStart            = PhysicalStart;
+  Hob->ResourceLength           = ResourceLength;
+  Hob->ResourceMemoryAttributes = ResourceMemoryAttributes;
 
-  if (OwnerGUID != NULL) {
-    CopyGuid (&Hob->V1.Owner, OwnerGUID);
+  if (OwnerGuid == NULL) {
+    ZeroMem (&Hob->Owner, sizeof (EFI_GUID));
   } else {
-    ZeroMem (&(Hob->V1.Owner), sizeof (EFI_GUID));
+    CopyGuid (&Hob->Owner, OwnerGuid);
   }
 }
-
-// MU_CHANGE End
 
 /**
   Builds a HOB that describes a chunk of system memory.

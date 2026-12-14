@@ -3315,6 +3315,71 @@ Pkcs7Verify (
 }
 
 /**
+  Implements CmsVerify() using Pkcs7Verify() because EDKII_CRYPTO_PROTOCOL
+  does not expose CmsVerify(). Signer-chain output is not supported.
+**/
+BOOLEAN
+EFIAPI
+CmsVerify (
+  IN  CONST UINT8  *P7Data,
+  IN  UINTN        P7Length,
+  IN  CONST UINT8  *TrustedCert,
+  IN  UINTN        CertLength,
+  IN  CONST UINT8  *InData,
+  IN  UINTN        DataLength,
+  OUT UINT8        **SignerChain      OPTIONAL,
+  OUT UINTN        *SignerChainSize   OPTIONAL
+  )
+{
+  EDKII_CRYPTO_PROTOCOL  *CryptoServices;
+
+  if (SignerChain != NULL) {
+    *SignerChain = NULL;
+  }
+
+  if (SignerChainSize != NULL) {
+    *SignerChainSize = 0;
+  }
+
+  if ((SignerChain != NULL) || (SignerChainSize != NULL)) {
+    return FALSE;
+  }
+
+  CryptoServices = (EDKII_CRYPTO_PROTOCOL *)GetCryptoServices ();
+  if ((CryptoServices == NULL) || (CryptoServices->Pkcs7Verify == NULL)) {
+    return FALSE;
+  }
+
+  return CryptoServices->Pkcs7Verify (P7Data, P7Length, TrustedCert, CertLength, InData, DataLength);
+}
+
+/**
+  EDKII_CRYPTO_PROTOCOL does not expose the CMS signer count service.
+**/
+UINTN
+EFIAPI
+CmsGetSignerInfoNum (
+  IN CONST UINT8  *P7Data,
+  IN UINTN        P7Length
+  )
+{
+  return 0;
+}
+
+/**
+  EDKII_CRYPTO_PROTOCOL does not expose public-key capability reporting.
+**/
+BOOLEAN
+EFIAPI
+X509IsPublicKeySupported (
+  IN CONST UINT8  *Cert,
+  IN UINTN        CertSize
+  )
+{
+  return FALSE;
+}
+
+/**
   This function receives a PKCS7 formatted signature, and then verifies that
   the specified Enhanced or Extended Key Usages (EKU's) are present in the end-entity
   leaf signing certificate.
