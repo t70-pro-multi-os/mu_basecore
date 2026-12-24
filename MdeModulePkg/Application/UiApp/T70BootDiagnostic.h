@@ -1,5 +1,48 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Included only by the T70 FrontPage. Read-only HII text, no question callbacks.
+#ifndef T70_DISABLE_MODEM
+#ifndef T70_MODEM_RADIO_POLICY_H
+#define T70_MODEM_RADIO_POLICY_H
+#define T70_MODEM_RADIO_POLICY_VARIABLE L"T70ModemRadioOn"
+#define T70_MODEM_RADIO_ON 1U
+#define T70_MODEM_RADIO_OFF 0U
+#define T70_MODEM_RADIO_POLICY_ATTRIBUTES (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
+#define T70_MODEM_RADIO_QUESTION_ID 0x10F1U
+STATIC EFI_GUID gT70ModemRadioPolicyGuid = {0xe70b6f9a,0x6f2c,0x4d1e,{0x9b,0x63,0x58,0x30,0x70,0x72,0x6f,0x31}};
+#endif
+
+STATIC UINT8 ReadT70ModemRadio (VOID)
+{
+  UINT8 On = T70_MODEM_RADIO_ON;
+  UINTN Size = sizeof (On);
+  UINT32 Attributes;
+  EFI_STATUS Status = gRT->GetVariable (T70_MODEM_RADIO_POLICY_VARIABLE,
+                        &gT70ModemRadioPolicyGuid, &Attributes, &Size, &On);
+  return (!EFI_ERROR (Status) && Size == sizeof (On) && On == T70_MODEM_RADIO_OFF)
+         ? T70_MODEM_RADIO_OFF : T70_MODEM_RADIO_ON;
+}
+
+STATIC EFI_STATUS SetT70ModemRadio (UINT8 On)
+{
+  return gRT->SetVariable (T70_MODEM_RADIO_POLICY_VARIABLE, &gT70ModemRadioPolicyGuid,
+           T70_MODEM_RADIO_POLICY_ATTRIBUTES, sizeof (On), &On);
+}
+
+STATIC VOID
+AppendT70ModemRadioSetting (EFI_HII_HANDLE Hii, VOID *OpCodes)
+{
+  CHAR16 Prompt[40];
+  UINT8 On = ReadT70ModemRadio ();
+  UnicodeSPrint (Prompt, sizeof (Prompt), L"LTE radio: %s (press Enter to toggle)",
+                 On ? L"On" : L"Off");
+  HiiCreateActionOpCode (OpCodes, T70_MODEM_RADIO_QUESTION_ID,
+      HiiSetString (Hii, 0, Prompt, NULL),
+      HiiSetString (Hii, 0, L"Controls LTE RF when Windows MtkMdm starts.", NULL),
+      EFI_IFR_FLAG_CALLBACK, 0);
+}
+#endif
+
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Included only by the T70 FrontPage. Read-only boot diagnostics and LTE radio setting.
 STATIC EFI_STRING_ID mT70DiagnosticTokens[6];
 
 STATIC VOID

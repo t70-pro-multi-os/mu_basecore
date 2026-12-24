@@ -233,6 +233,19 @@ FrontPageCallback (
     *ActionRequest = EFI_BROWSER_ACTION_REQUEST_NONE;
     return EFI_SUCCESS;
   }
+#ifndef T70_DISABLE_MODEM
+  if (QuestionId == T70_MODEM_RADIO_QUESTION_ID) {
+    if (Action != EFI_BROWSER_ACTION_CHANGED || ActionRequest == NULL) return EFI_UNSUPPORTED;
+    UINT8 On = ReadT70ModemRadio ();
+    EFI_STATUS Status = SetT70ModemRadio (On == T70_MODEM_RADIO_ON ? T70_MODEM_RADIO_OFF : T70_MODEM_RADIO_ON);
+    if (EFI_ERROR (Status)) {
+      Print (L"Could not save LTE radio policy: %r\\r\\n", Status);
+      return Status;
+    }
+    *ActionRequest = EFI_BROWSER_ACTION_REQUEST_FORM_APPLY;
+    return EFI_SUCCESS;
+  }
+#endif
 #endif
   return UiFrontPageCallbackHandler (gFrontPagePrivate.HiiHandle, Action, QuestionId, Type, Value, ActionRequest);
 }
@@ -282,6 +295,9 @@ UpdateFrontPageForm (
 
 #ifdef T70PRO_RAM_DIAGNOSTICS
   AppendT70BootDiagnostic (gFrontPagePrivate.HiiHandle, StartOpCodeHandle);
+#ifndef T70_DISABLE_MODEM
+  AppendT70ModemRadioSetting (gFrontPagePrivate.HiiHandle, StartOpCodeHandle);
+#endif
 #endif
 
   //
