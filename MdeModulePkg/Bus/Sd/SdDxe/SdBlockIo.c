@@ -65,14 +65,27 @@ SdValidateMediaId (
 }
 
 /**
-  Convert the PassThru no-slot status to the Block I/O no-media status.
+  Convert a PassThru status to one that Block I/O may return: no slot is no
+  media, and a failed transfer is a device error (UEFI 2.10, 13.9). Windows Boot
+  Manager maps EFI_TIMEOUT and EFI_NO_RESPONSE to STATUS_TIMEOUT, a success code,
+  and would use the unread rest of the buffer.
 **/
 static EFI_STATUS
 SdNormalizeMediaStatus (
   IN EFI_STATUS  Status
   )
 {
-  return (Status == EFI_NOT_FOUND) ? EFI_NO_MEDIA : Status;
+  switch (Status) {
+    case EFI_NOT_FOUND:
+      return EFI_NO_MEDIA;
+    case EFI_TIMEOUT:
+    case EFI_NO_RESPONSE:
+    case EFI_CRC_ERROR:
+    case EFI_ABORTED:
+      return EFI_DEVICE_ERROR;
+    default:
+      return Status;
+  }
 }
 
 /**
