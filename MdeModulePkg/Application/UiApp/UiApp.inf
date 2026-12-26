@@ -28,7 +28,6 @@
   FrontPageVfr.Vfr
   FrontPageStrings.uni
   FrontPage.c
-  T70BootDiagnostic.h
   String.c
   FrontPageCustomizedUi.c
   FrontPageCustomizedUiSupport.c

@@ -18,11 +18,18 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 #define PICKLIST_HIGHLIGHT_BACKGROUND  EFI_BACKGROUND_CYAN
 #define TITLE_TEXT                     EFI_WHITE
 #define TITLE_BACKGROUND               EFI_BACKGROUND_BLUE
+#ifdef T70_PLATFORM_SETUP
+#define KEYHELP_TEXT                   TITLE_TEXT
+#define KEYHELP_BACKGROUND             TITLE_BACKGROUND
+#define BANNER_TEXT                    TITLE_TEXT
+#define BANNER_BACKGROUND              TITLE_BACKGROUND
+#else
 #define KEYHELP_TEXT                   EFI_LIGHTGRAY
 #define KEYHELP_BACKGROUND             EFI_BACKGROUND_BLACK
-#define SUBTITLE_BACKGROUND            EFI_BACKGROUND_LIGHTGRAY
 #define BANNER_TEXT                    EFI_BLUE
 #define BANNER_BACKGROUND              EFI_BACKGROUND_LIGHTGRAY
+#endif
+#define SUBTITLE_BACKGROUND            EFI_BACKGROUND_LIGHTGRAY
 #define FIELD_TEXT_GRAYED              EFI_DARKGRAY
 #define FIELD_BACKGROUND               EFI_BACKGROUND_LIGHTGRAY
 #define POPUP_TEXT                     EFI_LIGHTGRAY

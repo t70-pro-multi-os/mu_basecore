@@ -3228,11 +3228,12 @@ UiDisplayMenu (
           }
 
           EventType = UiWaitForEvent (gST->ConIn->WaitForKey);
-          if (EventType == UIEventKey) {
-            gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
+          // A key notification does not guarantee a complete keystroke.
+          // Retry the checked read above instead of dispatching stale data
+          // when the console splitter reports EFI_NOT_READY on wakeup.
+          if (EventType != UIEventKey) {
+            break;
           }
-
-          break;
         }
 
         if (EventType == UIEventDriver) {

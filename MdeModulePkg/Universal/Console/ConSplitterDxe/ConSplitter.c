@@ -3429,7 +3429,20 @@ ConSplitterTextInReadKeyStroke (
     mConInIsConnect = TRUE;
   }
 
+#ifdef T70_PLATFORM_SETUP
+  // Some input paths report Esc as U+001B instead of a scan code. The
+  // browser and its pick lists dispatch scan codes only for CHAR_NULL.
+  EFI_STATUS Status = ConSplitterTextInPrivateReadKeyStroke (Private, Key);
+  if (!EFI_ERROR (Status) && (Key->UnicodeChar == 0x1B) &&
+      ((Key->ScanCode == SCAN_NULL) || (Key->ScanCode == SCAN_ESC))) {
+    Key->UnicodeChar = CHAR_NULL;
+    Key->ScanCode    = SCAN_ESC;
+  }
+
+  return Status;
+#else
   return ConSplitterTextInPrivateReadKeyStroke (Private, Key);
+#endif
 }
 
 /**

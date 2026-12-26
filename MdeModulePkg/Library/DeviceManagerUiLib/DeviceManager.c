@@ -7,6 +7,9 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include "DeviceManager.h"
+#ifdef T70_PLATFORM_SETUP
+#include <Library/T70DeviceSettingsLib.h>
+#endif
 
 DEVICE_MANAGER_CALLBACK_DATA  gDeviceManagerPrivate = {
   DEVICE_MANAGER_CALLBACK_DATA_SIGNATURE,
@@ -590,6 +593,12 @@ CreateDeviceManagerForm (
   EndLabel->ExtendOpCode = EFI_IFR_EXTEND_OP_LABEL;
   EndLabel->Number       = LABEL_END;
 
+#ifdef T70_PLATFORM_SETUP
+  if (NextShowFormId == DEVICE_MANAGER_FORM_ID) {
+    T70AppendDeviceSettings (HiiHandle, StartOpCodeHandle);
+  }
+#endif
+
   //
   // Get all the Hii handles
   //
@@ -855,6 +864,16 @@ DeviceManagerCallback (
 {
   UINTN  CurIndex;
 
+#ifdef T70_PLATFORM_SETUP
+  if ((QuestionId == T70_LTE_RADIO_ID) || (QuestionId == T70_GPU_MEMORY_ID)) {
+    if (ActionRequest != NULL) {
+      *ActionRequest = EFI_BROWSER_ACTION_REQUEST_NONE;
+    }
+
+    return T70DeviceSettingCallback (Action, QuestionId, Type, Value);
+  }
+#endif
+
   if (Action == EFI_BROWSER_ACTION_FORM_OPEN) {
     //
     // Means enter the device manager form.
@@ -935,6 +954,11 @@ DeviceManagerUiLibConstructor (
                                       NULL
                                       );
   ASSERT (gDeviceManagerPrivate.HiiHandle != NULL);
+#ifdef T70_PLATFORM_SETUP
+  HiiSetString (gDeviceManagerPrivate.HiiHandle, STRING_TOKEN (STR_DEVICES_LIST), L"Onboard Devices", NULL);
+  HiiSetString (gDeviceManagerPrivate.HiiHandle, STRING_TOKEN (STR_EDKII_MENU_HELP), L"Configure onboard devices.", NULL);
+  HiiSetString (gDeviceManagerPrivate.HiiHandle, STRING_TOKEN (STR_EXIT_STRING), L"Press Esc or hold Power to return.", NULL);
+#endif
 
   //
   // The device manager form contains a page listing all the network

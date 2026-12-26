@@ -8,7 +8,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include "FrontPage.h"
-#ifdef T70PRO_RAM_DIAGNOSTICS
+#ifdef T70_DEVICE_CHECK
 #include <Pi/PiFirmwareFile.h>
 #include <Library/DxeServicesLib.h>
 STATIC EFI_GUID mDeviceCheckGuid = {0x5d2d4f70,0x9b16,0x47b8,{0x90,0xdc,0xa5,0xb1,0xc6,0x64,0x78,0xd2}};
@@ -31,7 +31,6 @@ STATIC VOID LaunchDeviceCheck (VOID) {
 #ifdef T70PRO_RAM_DIAGNOSTICS
 #include <Library/IoLib.h>
 #include <Library/CacheMaintenanceLib.h>
-#include "T70BootDiagnostic.h"
 STATIC VOID RecordT70SetupPhase (UINT32 Stage)
 {
   UINT32 Sequence;
@@ -225,7 +224,7 @@ FrontPageCallback (
   OUT EFI_BROWSER_ACTION_REQUEST            *ActionRequest
   )
 {
-#ifdef T70PRO_RAM_DIAGNOSTICS
+#ifdef T70_DEVICE_CHECK
   if (QuestionId == 0x10f0) {
     if (Action != EFI_BROWSER_ACTION_CHANGED) return EFI_UNSUPPORTED;
     if (ActionRequest == NULL) return EFI_INVALID_PARAMETER;
@@ -233,19 +232,6 @@ FrontPageCallback (
     *ActionRequest = EFI_BROWSER_ACTION_REQUEST_NONE;
     return EFI_SUCCESS;
   }
-#ifndef T70_DISABLE_MODEM
-  if (QuestionId == T70_MODEM_RADIO_QUESTION_ID) {
-    if (Action != EFI_BROWSER_ACTION_CHANGED || ActionRequest == NULL) return EFI_UNSUPPORTED;
-    UINT8 On = ReadT70ModemRadio ();
-    EFI_STATUS Status = SetT70ModemRadio (On == T70_MODEM_RADIO_ON ? T70_MODEM_RADIO_OFF : T70_MODEM_RADIO_ON);
-    if (EFI_ERROR (Status)) {
-      Print (L"Could not save LTE radio policy: %r\\r\\n", Status);
-      return Status;
-    }
-    *ActionRequest = EFI_BROWSER_ACTION_REQUEST_FORM_APPLY;
-    return EFI_SUCCESS;
-  }
-#endif
 #endif
   return UiFrontPageCallbackHandler (gFrontPagePrivate.HiiHandle, Action, QuestionId, Type, Value, ActionRequest);
 }
@@ -293,13 +279,6 @@ UpdateFrontPageForm (
   EndGuidLabel->ExtendOpCode = EFI_IFR_EXTEND_OP_LABEL;
   EndGuidLabel->Number       = LABEL_END;
 
-#ifdef T70PRO_RAM_DIAGNOSTICS
-  AppendT70BootDiagnostic (gFrontPagePrivate.HiiHandle, StartOpCodeHandle);
-#ifndef T70_DISABLE_MODEM
-  AppendT70ModemRadioSetting (gFrontPagePrivate.HiiHandle, StartOpCodeHandle);
-#endif
-#endif
-
   //
   // Updata Front Page form
   //
@@ -308,7 +287,7 @@ UpdateFrontPageForm (
     StartOpCodeHandle
     );
 
-#ifdef T70PRO_RAM_DIAGNOSTICS
+#ifdef T70_DEVICE_CHECK
   HiiCreateActionOpCode (StartOpCodeHandle, 0x10f0,
     HiiSetString (gFrontPagePrivate.HiiHandle, 0, L"Device Check", NULL),
     HiiSetString (gFrontPagePrivate.HiiHandle, 0, L"Inspect USB, storage and input without a boot disk", NULL),
@@ -459,9 +438,6 @@ FreeFrontPage (
   //
   // Publish our HII data
   //
-#ifdef T70PRO_RAM_DIAGNOSTICS
-  ResetT70DiagnosticStrings ();
-#endif
   HiiRemovePackages (gFrontPagePrivate.HiiHandle);
 
   if (gFrontPagePrivate.LanguageToken != NULL) {
@@ -746,6 +722,25 @@ UpdateFrontPageBannerStrings (
     Status = Smbios->GetNext (Smbios, &SmbiosHandle, NULL, &Record, NULL);
   }
 
+#ifdef T70_PLATFORM_SETUP
+  HiiSetString (gFrontPagePrivate.HiiHandle, STRING_TOKEN (STR_LANGUAGE_SELECT_HELP),
+    L"Choose the language for UEFI Setup.", NULL);
+  NewString = HiiGetString (gFrontPagePrivate.HiiHandle, STRING_TOKEN (STR_FRONT_PAGE_COMPUTER_MODEL), NULL);
+  if (NewString != NULL) {
+    CHAR16 Title[MAX_STRING_LEN];
+    UnicodeSPrint (Title, sizeof (Title), L"%s   UEFI Setup", NewString);
+    HiiSetString (gFrontPagePrivate.HiiHandle, STRING_TOKEN (STR_FRONT_PAGE_COMPUTER_MODEL), Title, NULL);
+    FreePool (NewString);
+  }
+  NewString = HiiGetString (gFrontPagePrivate.HiiHandle, STRING_TOKEN (STR_FRONT_PAGE_BIOS_VERSION), NULL);
+  if (NewString != NULL) {
+    CHAR16 Version[MAX_STRING_LEN];
+    UnicodeSPrint (Version, sizeof (Version), L"Firmware Version  %s", NewString);
+    HiiSetString (gFrontPagePrivate.HiiHandle, STRING_TOKEN (STR_FRONT_PAGE_BIOS_VERSION), Version, NULL);
+    FreePool (NewString);
+  }
+#endif
+
   //
   // Now update the total installed RAM size
   //
@@ -890,9 +885,9 @@ UiSetConsoleMode (
                   //
                   // Update text mode PCD.
                   //
-                  Status = PcdSet32S (PcdConOutColumn, mSetupTextModeColumn);
+                  Status = PcdSet32S (PcdConOutColumn, (UINT32)NewColumns);
                   ASSERT_EFI_ERROR (Status);
-                  Status = PcdSet32S (PcdConOutRow, mSetupTextModeRow);
+                  Status = PcdSet32S (PcdConOutRow, (UINT32)NewRows);
                   ASSERT_EFI_ERROR (Status);
                   FreePool (Info);
                   return EFI_SUCCESS;
