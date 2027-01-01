@@ -114,6 +114,7 @@
       GptLib|MdeModulePkg/Library/GptLib/GptLib.inf
   }
 
+
   #
   # Build HOST_APPLICATION Libraries
   #
